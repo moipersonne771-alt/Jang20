@@ -24,7 +24,7 @@
   <!-- React & ReactDOM Production CDN -->
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <!-- Babel Standalone pour exécuter JSX directement dans index.html sur GitHub Pages -->
+  <!-- Babel Standalone -->
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <!-- Lucide Icons CDN -->
   <script src="https://unpkg.com/lucide@latest"></script>
@@ -33,37 +33,38 @@
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect, useMemo } = React;
+    const { useState, useEffect, useMemo, useCallback } = React;
 
     // ============================================================================
-    // COMPOSANT D'ICÔNES LUCIDE AUTONOME (COMPATIBLE GITHUB PAGES SANS BUNDLER)
+    // CACHE ICÔNES LUCIDE EN MÉMOIRE (ÉVITE LES RE-RENDERS SVG COÛTEUX)
     // ============================================================================
-    const Icon = ({ name, className = "w-5 h-5" }) => {
-      const [svgHtml, setSvgHtml] = useState("");
-
-      useEffect(() => {
-        if (window.lucide && window.lucide.icons && window.lucide.icons[name]) {
-          try {
-            const iconElement = window.lucide.createElement(window.lucide.icons[name]);
-            iconElement.setAttribute("class", className);
-            setSvgHtml(iconElement.outerHTML);
-          } catch (e) {
-            setSvgHtml("");
-          }
+    const ICON_CACHE = {};
+    const Icon = React.memo(({ name, className = "w-5 h-5" }) => {
+      const cacheKey = `${name}_${className}`;
+      if (!ICON_CACHE[cacheKey] && window.lucide?.icons?.[name]) {
+        try {
+          const el = window.lucide.createElement(window.lucide.icons[name]);
+          el.setAttribute("class", className);
+          ICON_CACHE[cacheKey] = el.outerHTML;
+        } catch {
+          ICON_CACHE[cacheKey] = "";
         }
-      }, [name, className]);
-
+      }
       return (
         <span
           className="inline-flex items-center justify-center shrink-0"
-          dangerouslySetInnerHTML={{ __html: svgHtml }}
+          dangerouslySetInnerHTML={{ __html: ICON_CACHE[cacheKey] || "" }}
         />
       );
-    };
+    });
 
     // ============================================================================
-    // UTILITAIRES MÉTIER (IDENTIFIANT MONO-APPAREIL PERSISTANT)
+    // UTILITAIRES : IDENTIFIANT APPAREIL, CACHE LOCAL & EXTRACTION ID DRIVE
     // ============================================================================
+    const CACHE_KEY_CATALOG = 'jangal20_catalog_v2';
+    const CACHE_TTL_MS = 1000 * 60 * 60 * 12; // 12 heures de cache local
+    const SESSION_KEY_CODE = 'jangal20_saved_code';
+
     const getDeviceId = () => {
       try {
         let id = window.localStorage.getItem('jangal20_device_id');
@@ -77,8 +78,39 @@
       }
     };
 
+    const readCachedCatalog = () => {
+      try {
+        const raw = window.localStorage.getItem(CACHE_KEY_CATALOG);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (Date.now() - parsed.timestamp > CACHE_TTL_MS) return null;
+        return parsed.data;
+      } catch {
+        return null;
+      }
+    };
+
+    const writeCachedCatalog = (data) => {
+      try {
+        window.localStorage.setItem(
+          CACHE_KEY_CATALOG,
+          JSON.stringify({ timestamp: Date.now(), data })
+        );
+      } catch {}
+    };
+
+    const extractDriveId = (input) => {
+      if (!input) return '';
+      const trimmed = input.trim();
+      const matchFile = trimmed.match(/\/d\/([a-zA-Z0-9_-]{10,})/);
+      if (matchFile && matchFile[1]) return matchFile[1];
+      const matchParam = trimmed.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+      if (matchParam && matchParam[1]) return matchParam[1];
+      return trimmed;
+    };
+
     // ============================================================================
-    // CONFIGURATION SUPABASE PRODUCTION (100% BASE DE DONNÉES RÉELLE)
+    // CONFIGURATION SUPABASE
     // ============================================================================
     const SUPABASE_URL = 'https://xpjorcjfymdoqkebptnp.supabase.co';
     const SUPABASE_ANON_KEY = 'sb_publishable_BDeS_HRWO9Ybwz9vNuV7Kg_cJQGQm_2';
@@ -95,36 +127,38 @@
       modules: [],
       capsules: [],
       users: [],
-      subscriptions: [],
       student_capsule_progress: [],
     };
 
     // ============================================================================
-    // COMPOSANT PRINCIPAL DE L'APPLICATION (VERSION FINALE CORRIGÉE)
+    // COMPOSANT PRINCIPAL DE L'APPLICATION
     // ============================================================================
     function App() {
       const [db, setDb] = useState(EMPTY_DB);
       const [isLoadingData, setIsLoadingData] = useState(true);
       const [dbLoadError, setDbLoadError] = useState(null);
+      const [isUsingCache, setIsUsingCache] = useState(false);
 
       // État de session utilisateur
       const [currentUser, setCurrentUser] = useState(null);
       const [isPremiumActive, setIsPremiumActive] = useState(false);
+      const [subscriptionExpiresAt, setSubscriptionExpiresAt] = useState(null);
 
       // Navigation de l'application
       const [view, setView] = useState('landing');
       const [selectedLevelId, setSelectedLevelId] = useState('');
       const [selectedSubjectId, setSelectedSubjectId] = useState(null);
       const [activeCapsuleId, setActiveCapsuleId] = useState(null);
+      const [openPremiumModalOnMount, setOpenPremiumModalOnMount] = useState(false);
 
       // Notification Toast moderne
       const [toast, setToast] = useState(null);
-      const notify = (message, type = 'info') => {
+      const notify = useCallback((message, type = 'info') => {
         setToast({ message, type });
         setTimeout(() => setToast(null), 4500);
-      };
+      }, []);
 
-      // --- REQUÊTE REST SUPABASE (AVEC DIAGNOSTIC D'ERREUR) ---
+      // --- REQUÊTE REST SUPABASE ALLÉGÉE ---
       const fetchSupabaseTable = async (path, throwOnError = false) => {
         try {
           const response = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
@@ -142,14 +176,15 @@
             if (throwOnError) throw new Error(detail);
             return [];
           }
-          return await response.json();
+          const text = await response.text();
+          return text ? JSON.parse(text) : [];
         } catch (err) {
           if (throwOnError) throw err;
           return [];
         }
       };
 
-      // --- APPEL RPC SUPABASE ---
+      // --- APPEL RPC SUPABASE (GÈRE AUSSI LES FONCTIONS RETURNS VOID) ---
       const callSupabaseRpc = async (fnName, params = {}) => {
         const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fnName}`, {
           method: 'POST',
@@ -160,82 +195,87 @@
           },
           body: JSON.stringify(params),
         });
+
+        const rawText = await response.text();
+
         if (!response.ok) {
           let errMsg = 'Erreur serveur Supabase';
-          try {
-            const errJson = await response.json();
-            errMsg = errJson.message || errJson.details || errMsg;
-          } catch {
-            const errText = await response.text();
-            if (errText) errMsg = errText;
+          if (rawText) {
+            try {
+              const errJson = JSON.parse(rawText);
+              errMsg = errJson.message || errJson.details || errMsg;
+            } catch {
+              errMsg = rawText;
+            }
           }
           throw new Error(errMsg);
         }
-        return await response.json();
+
+        if (!rawText || !rawText.trim()) {
+          return { success: true };
+        }
+
+        try {
+          return JSON.parse(rawText);
+        } catch {
+          return { success: true };
+        }
       };
 
-      // --- CHARGEMENT INITIAL DU CATALOGUE DEPUIS SUPABASE ---
-      const loadCatalogueFromSupabase = async () => {
+      // --- CHARGEMENT DU CATALOGUE AVEC CACHE LOCAL ---
+      const loadCatalogueFromSupabase = async (forceRefresh = false) => {
         setIsLoadingData(true);
         setDbLoadError(null);
+
+        if (!forceRefresh) {
+          const cached = readCachedCatalog();
+          if (cached && Array.isArray(cached.levels) && cached.levels.length > 0) {
+            setDb((prev) => ({
+              ...prev,
+              ...cached,
+            }));
+            setSelectedLevelId((prevId) => prevId || cached.levels[0].id);
+            setIsUsingCache(true);
+            setIsLoadingData(false);
+            return;
+          }
+        }
+
         try {
           const [levels, subjects, modules, capsules, plans, settings] = await Promise.all([
-            fetchSupabaseTable('levels?select=*&order=display_order.asc', true),
-            fetchSupabaseTable('subjects?select=*&order=display_order.asc'),
-            fetchSupabaseTable('modules?select=*&order=order_index.asc'),
+            fetchSupabaseTable('levels?select=id,name,display_order&order=display_order.asc', true),
+            fetchSupabaseTable('subjects?select=id,level_id,name,display_order&order=display_order.asc'),
+            fetchSupabaseTable('modules?select=id,subject_id,title,description,order_index&order=order_index.asc'),
             fetchSupabaseTable('capsules?select=id,module_id,title,order_index,is_free_preview,exercises_drive_id&order=order_index.asc'),
-            fetchSupabaseTable('subscription_plans?select=*&is_available=eq.true&order=price_fcfa.asc'),
-            fetchSupabaseTable('platform_settings?select=*&id=eq.1'),
+            fetchSupabaseTable('subscription_plans?select=id,code,title,billing_type,price_fcfa,duration_days&is_available=eq.true&order=price_fcfa.asc'),
+            fetchSupabaseTable('platform_settings?select=id,admin_whatsapp_number,wave_receiver_number&id=eq.1'),
           ]);
 
-          setDb((prev) => ({
-            ...prev,
+          const catalogPayload = {
             levels: Array.isArray(levels) ? levels : [],
             subjects: Array.isArray(subjects) ? subjects : [],
             modules: Array.isArray(modules) ? modules : [],
             capsules: Array.isArray(capsules) ? capsules : [],
             subscription_plans: Array.isArray(plans) ? plans : [],
-            platform_settings: Array.isArray(settings) && settings[0] ? settings[0] : prev.platform_settings,
-          }));
+            platform_settings: Array.isArray(settings) && settings[0] ? settings[0] : EMPTY_DB.platform_settings,
+          };
 
-          if (Array.isArray(levels) && levels.length > 0) {
-            setSelectedLevelId((prevId) => prevId || levels[0].id);
+          setDb((prev) => ({
+            ...prev,
+            ...catalogPayload,
+          }));
+          setIsUsingCache(false);
+
+          if (catalogPayload.levels.length > 0) {
+            writeCachedCatalog(catalogPayload);
+            setSelectedLevelId((prevId) => prevId || catalogPayload.levels[0].id);
           } else {
             setDbLoadError("La table 'levels' est vide ou protégée par une règle RLS en lecture publique.");
           }
         } catch (err) {
-          // Tentative de repli via RPC publique si la lecture directe REST est bloquée par RLS
-          const fallbackRpcs = ['get_public_catalogue', 'get_catalogue', 'get_levels_and_plans', 'get_levels'];
-          let recovered = false;
-
-          for (const rpcName of fallbackRpcs) {
-            try {
-              const rpcData = await callSupabaseRpc(rpcName, {});
-              const extractedLevels = Array.isArray(rpcData) ? rpcData : rpcData?.levels;
-              if (Array.isArray(extractedLevels) && extractedLevels.length > 0) {
-                setDb((prev) => ({
-                  ...prev,
-                  levels: extractedLevels,
-                  subjects: Array.isArray(rpcData?.subjects) ? rpcData.subjects : prev.subjects,
-                  modules: Array.isArray(rpcData?.modules) ? rpcData.modules : prev.modules,
-                  capsules: Array.isArray(rpcData?.capsules) ? rpcData.capsules : prev.capsules,
-                  subscription_plans: Array.isArray(rpcData?.subscription_plans || rpcData?.plans)
-                    ? (rpcData.subscription_plans || rpcData.plans)
-                    : prev.subscription_plans,
-                  platform_settings: rpcData?.platform_settings || prev.platform_settings,
-                }));
-                setSelectedLevelId((prevId) => prevId || extractedLevels[0].id);
-                recovered = true;
-                break;
-              }
-            } catch {}
-          }
-
-          if (!recovered) {
-            const msg = `Erreur Supabase (levels) : ${err.message}`;
-            setDbLoadError(msg);
-            notify(msg, 'error');
-          }
+          const msg = `Erreur Supabase : ${err.message}`;
+          setDbLoadError(msg);
+          notify(msg, 'error');
         } finally {
           setIsLoadingData(false);
         }
@@ -245,7 +285,7 @@
       const loadStudentProgress = async (userId) => {
         if (!userId) return;
         const progress = await fetchSupabaseTable(
-          `student_capsule_progress?select=*&user_id=eq.${userId}`
+          `student_capsule_progress?select=user_id,capsule_id,score_out_of_20,is_completed&user_id=eq.${userId}`
         );
         setDb((prev) => ({
           ...prev,
@@ -253,22 +293,83 @@
         }));
       };
 
-      // --- CHARGEMENT DES DONNÉES COMPLÈTES POUR LE GÉRANT ---
-      const loadAdminData = async () => {
-        const [adminDashboardRows, allCapsules] = await Promise.all([
-          fetchSupabaseTable('admin_students_dashboard?select=*'),
-          fetchSupabaseTable('capsules?select=*&order=order_index.asc'),
-        ]);
+      // --- MISE À JOUR OPTIMISTE DE LA PROGRESSION ---
+      const handleOptimisticProgressUpdate = useCallback((userId, capsuleId, score20, isCompleted) => {
+        setDb((prev) => {
+          const existingIdx = prev.student_capsule_progress.findIndex(
+            (p) => p.user_id === userId && p.capsule_id === capsuleId
+          );
+          const updatedEntry = {
+            user_id: userId,
+            capsule_id: capsuleId,
+            score_out_of_20: score20,
+            is_completed: isCompleted,
+          };
+          const nextList = [...prev.student_capsule_progress];
+          if (existingIdx >= 0) {
+            nextList[existingIdx] = updatedEntry;
+          } else {
+            nextList.push(updatedEntry);
+          }
+          return {
+            ...prev,
+            student_capsule_progress: nextList,
+          };
+        });
+      }, []);
+
+      // --- CHARGEMENT DES DONNÉES ADMIN ---
+      const loadAdminUsers = async () => {
+        const adminDashboardRows = await fetchSupabaseTable('admin_students_dashboard?select=*');
         setDb((prev) => ({
           ...prev,
           users: Array.isArray(adminDashboardRows) ? adminDashboardRows : [],
-          capsules: Array.isArray(allCapsules) && allCapsules.length ? allCapsules : prev.capsules,
         }));
       };
 
+      const loadAdminFullCapsules = async () => {
+        const allCapsules = await fetchSupabaseTable(
+          'capsules?select=id,module_id,title,order_index,video_drive_id,pdf_drive_id,exercises_drive_id,is_free_preview&order=order_index.asc'
+        );
+        if (Array.isArray(allCapsules) && allCapsules.length > 0) {
+          setDb((prev) => ({
+            ...prev,
+            capsules: allCapsules,
+          }));
+        }
+      };
+
+      // Initialisation + reconnexion silencieuse
       useEffect(() => {
-        loadCatalogueFromSupabase();
+        const initApp = async () => {
+          await loadCatalogueFromSupabase(false);
+          try {
+            const savedCode = window.localStorage.getItem(SESSION_KEY_CODE);
+            if (savedCode && savedCode.length === 4) {
+              await handleLoginByCode(savedCode, true);
+            }
+          } catch {}
+        };
+        initApp();
       }, []);
+
+      // Vérification locale en temps réel de l'expiration de l'abonnement
+      useEffect(() => {
+        if (!isPremiumActive || !subscriptionExpiresAt) return;
+
+        const checkExpiration = () => {
+          const expiryTime = new Date(subscriptionExpiresAt).getTime();
+          if (!isNaN(expiryTime) && Date.now() >= expiryTime) {
+            setIsPremiumActive(false);
+            setSubscriptionExpiresAt(null);
+            notify('Votre abonnement est arrivé à expiration. Renouvelez votre accès pour continuer.', 'error');
+          }
+        };
+
+        checkExpiration();
+        const timerId = setInterval(checkExpiration, 30000);
+        return () => clearInterval(timerId);
+      }, [isPremiumActive, subscriptionExpiresAt, notify]);
 
       // 1. Génération lien WhatsApp Client -> Gérant
       const buildClientToAdminWaLink = (requestType, data) => {
@@ -284,20 +385,28 @@
         return `https://wa.me/${adminPhone}?text=${encodeURIComponent(msg)}`;
       };
 
-      // 2. Helper de validation d'une capsule (évite de bloquer si is_completed est true en base)
-      const isCapsuleValidatedInDb = (userId, capsuleId) => {
-        if (!userId) return false;
-        return db.student_capsule_progress.some(
-          (p) =>
-            p.user_id === userId &&
-            p.capsule_id === capsuleId &&
-            (Boolean(p.is_completed) || Number(p.score_out_of_20) >= 20)
-        );
-      };
+      // 2. Helper de validation d'une capsule
+      const isCapsuleValidatedInDb = useCallback(
+        (userId, capsuleId) => {
+          if (!userId) return false;
+          return db.student_capsule_progress.some(
+            (p) =>
+              p.user_id === userId &&
+              p.capsule_id === capsuleId &&
+              (Boolean(p.is_completed) || Number(p.score_out_of_20) >= 20)
+          );
+        },
+        [db.student_capsule_progress]
+      );
 
-      // 3. Vérification déblocage séquentiel Module & Capsule (corrigée)
+      // 3. Vérification déblocage séquentiel Module & Capsule
       const isModuleUnlocked = (userId, moduleId) => {
         if (currentUser?.role === 'admin') return true;
+        // Par défaut ('flexible'), tous les modules d'une matière sont ouverts
+        // pour s'adapter à l'ordre de chaque établissement.
+        // Seul le mode 'guided' impose l'enchaînement strict des modules.
+        if (!currentUser || currentUser.learning_mode !== 'guided') return true;
+
         const mod = db.modules.find((m) => m.id === moduleId);
         if (!mod) return false;
         if (mod.order_index === 1) return true;
@@ -310,7 +419,6 @@
         if (!prevMod) return true;
 
         const prevCaps = db.capsules.filter((c) => c.module_id === prevMod.id);
-        // Si le module précédent n'a pas encore de capsules publiées, ne pas bloquer la progression
         if (prevCaps.length === 0) return true;
 
         return prevCaps.every((cap) => isCapsuleValidatedInDb(userId, cap.id));
@@ -333,8 +441,8 @@
         return isCapsuleValidatedInDb(userId, prevCap.id);
       };
 
-      // 4. Connexion 100% via RPC login_by_code_only
-      const handleLoginByCode = async (rawCode) => {
+      // 4. Connexion via RPC login_by_code_only
+      const handleLoginByCode = async (rawCode, isSilentRestore = false) => {
         const cleanCode = rawCode.trim().toUpperCase();
         if (cleanCode.length !== 4) {
           return { success: false, error: 'Veuillez saisir un code à 4 caractères.' };
@@ -349,8 +457,17 @@
           });
 
           if (!rpcRes || !rpcRes.success) {
+            if (isSilentRestore) {
+              try {
+                window.localStorage.removeItem(SESSION_KEY_CODE);
+              } catch {}
+            }
             return rpcRes || { success: false, error: "Code d'accès invalide." };
           }
+
+          try {
+            window.localStorage.setItem(SESSION_KEY_CODE, cleanCode);
+          } catch {}
 
           const userObj = {
             id: rpcRes.user_id,
@@ -360,25 +477,29 @@
             access_code: rpcRes.access_code,
             role: rpcRes.role,
             level_id: rpcRes.level_id,
+            learning_mode: rpcRes.learning_mode || 'flexible',
           };
 
           setCurrentUser(userObj);
           setIsPremiumActive(Boolean(rpcRes.is_premium_active));
+          setSubscriptionExpiresAt(rpcRes.expires_at || null);
           if (rpcRes.level_id) setSelectedLevelId(rpcRes.level_id);
 
           if (rpcRes.role === 'admin') {
-            await loadAdminData();
+            await loadAdminUsers();
             setView('admin_dashboard');
-            notify('Espace Gérant connecté', 'success');
+            if (!isSilentRestore) notify('Espace Gérant connecté', 'success');
           } else {
             await loadStudentProgress(rpcRes.user_id);
             setView('student_dashboard');
-            notify(
-              rpcRes.is_premium_active
-                ? `Bienvenue ${rpcRes.first_name} ! Accès complet actif.`
-                : `Bienvenue ${rpcRes.first_name} ! Mode aperçu activé.`,
-              'success'
-            );
+            if (!isSilentRestore) {
+              notify(
+                rpcRes.is_premium_active
+                  ? `Bienvenue ${rpcRes.first_name} ! Accès complet actif.`
+                  : `Bienvenue ${rpcRes.first_name} ! Mode aperçu activé.`,
+                'success'
+              );
+            }
           }
           return { success: true };
         } catch (err) {
@@ -386,7 +507,7 @@
         }
       };
 
-      // 5. Inscription 100% via RPC register_student_with_code
+      // 5. Inscription via RPC register_student_with_code
       const handleRegisterStudent = async ({ firstName, lastName, levelId, whatsappNumber, planCode }) => {
         try {
           const rpcRes = await callSupabaseRpc('register_student_with_code', {
@@ -403,12 +524,19 @@
       };
 
       const handleLogout = () => {
+        try {
+          window.localStorage.removeItem(SESSION_KEY_CODE);
+        } catch {}
         setCurrentUser(null);
         setIsPremiumActive(false);
+        setSubscriptionExpiresAt(null);
         setActiveCapsuleId(null);
         setSelectedSubjectId(null);
         setView('landing');
       };
+
+      const effectiveLevelId =
+        currentUser?.role === 'student' && currentUser?.level_id ? currentUser.level_id : selectedLevelId;
 
       return (
         <div className="min-h-screen flex flex-col">
@@ -457,6 +585,18 @@
               </button>
 
               <div className="flex items-center gap-2 sm:gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadCatalogueFromSupabase(true);
+                    notify('Programme synchronisé avec la base de données.', 'success');
+                  }}
+                  title={isUsingCache ? 'Catalogue en cache local (cliquez pour synchroniser)' : 'Actualiser le catalogue'}
+                  className="p-2 rounded-xl text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
+                >
+                  <Icon name="RefreshCw" className="w-4 h-4" />
+                </button>
+
                 {currentUser ? (
                   <div className="flex items-center gap-2 sm:gap-3">
                     <div className="hidden sm:flex flex-col items-end">
@@ -492,7 +632,7 @@
             {isLoadingData ? (
               <div className="flex flex-col items-center justify-center py-24 space-y-4">
                 <div className="w-12 h-12 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin"></div>
-                <p className="text-sm font-bold text-slate-600">Chargement du programme depuis la base de données...</p>
+                <p className="text-sm font-bold text-slate-600">Chargement du programme...</p>
               </div>
             ) : (
               <>
@@ -500,8 +640,8 @@
                   <LandingAndAuthView
                     db={db}
                     dbLoadError={dbLoadError}
-                    onRetryLoad={loadCatalogueFromSupabase}
-                    onLogin={handleLoginByCode}
+                    onRetryLoad={() => loadCatalogueFromSupabase(true)}
+                    onLogin={(c) => handleLoginByCode(c, false)}
                     onRegister={handleRegisterStudent}
                     buildClientToAdminWaLink={buildClientToAdminWaLink}
                     onPreviewCatalog={() => {
@@ -517,7 +657,7 @@
                     db={db}
                     currentUser={currentUser}
                     isPremiumActive={isPremiumActive}
-                    selectedLevelId={selectedLevelId}
+                    selectedLevelId={effectiveLevelId}
                     setSelectedLevelId={setSelectedLevelId}
                     selectedSubjectId={selectedSubjectId}
                     setSelectedSubjectId={setSelectedSubjectId}
@@ -525,14 +665,11 @@
                     isCapsuleUnlocked={isCapsuleUnlocked}
                     isCapsuleValidatedInDb={isCapsuleValidatedInDb}
                     buildClientToAdminWaLink={buildClientToAdminWaLink}
+                    openPremiumModalOnMount={openPremiumModalOnMount}
+                    onClearOpenPremiumModal={() => setOpenPremiumModalOnMount(false)}
                     onOpenCapsule={(capId) => {
                       setActiveCapsuleId(capId);
                       setView('capsule_player');
-                    }}
-                    onRegisterSuccess={(userObj) => {
-                      setCurrentUser(userObj);
-                      setIsPremiumActive(false);
-                      if (userObj.level_id) setSelectedLevelId(userObj.level_id);
                     }}
                     onBackToAuth={() => setView('landing')}
                   />
@@ -545,7 +682,15 @@
                     isPremiumActive={isPremiumActive}
                     capsuleId={activeCapsuleId}
                     callSupabaseRpc={callSupabaseRpc}
-                    onRefreshProgress={() => loadStudentProgress(currentUser?.id)}
+                    onOptimisticProgress={handleOptimisticProgressUpdate}
+                    onSubscriptionExpired={() => {
+                      setIsPremiumActive(false);
+                      setSubscriptionExpiresAt(null);
+                      setActiveCapsuleId(null);
+                      setOpenPremiumModalOnMount(true);
+                      setView('student_dashboard');
+                      notify('Votre abonnement a expiré. Choisissez une formule pour continuer.', 'error');
+                    }}
                     notify={notify}
                     onBack={() => {
                       setActiveCapsuleId(null);
@@ -559,10 +704,9 @@
                   <AdminDashboardView
                     db={db}
                     callSupabaseRpc={callSupabaseRpc}
-                    onRefreshAdmin={async () => {
-                      await loadAdminData();
-                      await loadCatalogueFromSupabase();
-                    }}
+                    onRefreshUsers={loadAdminUsers}
+                    onLoadFullCapsules={loadAdminFullCapsules}
+                    onRefreshCatalog={() => loadCatalogueFromSupabase(true)}
                     notify={notify}
                   />
                 )}
@@ -571,10 +715,13 @@
           </main>
 
           {/* PIED DE PAGE */}
-          <footer className="border-t border-slate-200/80 bg-white py-6 text-center text-xs text-slate-500">
+          <footer className="border-t border-slate-200/80 bg-white py-5 text-center text-xs text-slate-500">
             <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
               <span>© {new Date().getFullYear()} Jàngal 20 — Plateforme Éducative d'Excellence (BFEM & BAC)</span>
-              <span>Propulsé par Supabase & Google Drive</span>
+              <span className="inline-flex items-center gap-1.5 text-emerald-700 font-medium">
+                <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
+                Mode Éco-Data Actif
+              </span>
             </div>
           </footer>
         </div>
@@ -582,7 +729,7 @@
     }
 
     // ============================================================================
-    // VUE 1 : ACCUEIL, CONNEXION PAR CODE 4 CARACTÈRES & INSCRIPTION WHATSAPP/WAVE
+    // VUE 1 : ACCUEIL, CONNEXION PAR CODE 4 CARACTÈRES & INSCRIPTION
     // ============================================================================
     function LandingAndAuthView({
       db,
@@ -673,26 +820,8 @@
 
             <p className="text-base sm:text-lg text-slate-600 leading-relaxed">
               Accède à des capsules vidéo claires, des fiches de synthèse PDF et des exercices corrigés.
-              Chaque module se débloque uniquement lorsque tu maîtrises parfaitement le précédent.
+              Chaque leçon se débloque uniquement lorsque tu maîtrises parfaitement la précédente.
             </p>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
-              <div className="p-4 rounded-2xl bg-white border border-slate-200/80 shadow-sm">
-                <Icon name="KeyRound" className="w-6 h-6 text-emerald-600 mb-2" />
-                <h3 className="font-bold text-sm text-slate-900">Code à 4 caractères</h3>
-                <p className="text-xs text-slate-500 mt-1">Connexion instantanée sans mot de passe complexe.</p>
-              </div>
-              <div className="p-4 rounded-2xl bg-white border border-slate-200/80 shadow-sm">
-                <Icon name="Award" className="w-6 h-6 text-amber-500 mb-2" />
-                <h3 className="font-bold text-sm text-slate-900">Exigence 20/20</h3>
-                <p className="text-xs text-slate-500 mt-1">Reprends uniquement les questions ratées jusqu'au 20/20.</p>
-              </div>
-              <div className="p-4 rounded-2xl bg-white border border-slate-200/80 shadow-sm">
-                <Icon name="Smartphone" className="w-6 h-6 text-sky-600 mb-2" />
-                <h3 className="font-bold text-sm text-slate-900">Activation Wave</h3>
-                <p className="text-xs text-slate-500 mt-1">Règlement rapide via Wave et activation par WhatsApp.</p>
-              </div>
-            </div>
 
             <div className="pt-2 flex flex-wrap items-center gap-3">
               <button
@@ -811,7 +940,7 @@
                       </h2>
                       <p className="text-xs sm:text-sm text-slate-600 leading-relaxed max-w-md mx-auto">
                         Nous sommes ravis de t'accompagner vers l'excellence et le <strong>20/20</strong>.
-                        Garde précieusement ton code personnel ci-dessous : il te permet d'accéder immédiatement à tes premiers cours gratuits !
+                        Garde précieusement ton code personnel ci-dessous :
                       </p>
                     </div>
 
@@ -943,7 +1072,7 @@
     }
 
     // ============================================================================
-    // VUE 2 : TABLEAU DE BORD ÉLÈVE (CATALOGUE NIVEAU -> MATIÈRE -> MODULE -> CAPSULE)
+    // VUE 2 : TABLEAU DE BORD ÉLÈVE
     // ============================================================================
     function StudentDashboardView({
       db,
@@ -957,6 +1086,8 @@
       isCapsuleUnlocked,
       isCapsuleValidatedInDb,
       buildClientToAdminWaLink,
+      openPremiumModalOnMount,
+      onClearOpenPremiumModal,
       onOpenCapsule,
       onBackToAuth,
     }) {
@@ -969,9 +1100,19 @@
         }
       }, [db.subscription_plans, selectedPlanCode]);
 
+      useEffect(() => {
+        if (openPremiumModalOnMount) {
+          setPremiumModalCapsule({ title: 'Renouvellement de votre accès' });
+          onClearOpenPremiumModal?.();
+        }
+      }, [openPremiumModalOnMount, onClearOpenPremiumModal]);
+
+      const isStudentRestrictedToLevel = Boolean(currentUser && currentUser.role === 'student' && currentUser.level_id);
+      const activeLevelId = isStudentRestrictedToLevel ? currentUser.level_id : selectedLevelId;
+
       const subjectsForLevel = useMemo(
-        () => db.subjects.filter((s) => s.level_id === selectedLevelId),
-        [db.subjects, selectedLevelId]
+        () => db.subjects.filter((s) => s.level_id === activeLevelId),
+        [db.subjects, activeLevelId]
       );
 
       const activeSubjectId = useMemo(() => {
@@ -1005,16 +1146,16 @@
         };
       }, [db, subjectsForLevel, currentUser, isCapsuleValidatedInDb]);
 
-      const currentLevelObj = db.levels.find((l) => l.id === selectedLevelId);
+      const currentLevelObj = db.levels.find((l) => l.id === activeLevelId);
       const chosenPlan =
         db.subscription_plans.find((p) => p.code === selectedPlanCode) || db.subscription_plans[0];
 
       return (
         <div className="space-y-6">
-          {/* MODALE FORMULES D'ABONNEMENT (UNIQUEMENT AU CLIC SUR UNE CAPSULE PREMIUM QUAND INACTIF) */}
+          {/* MODALE FORMULES D'ABONNEMENT */}
           {premiumModalCapsule && (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm">
-              <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-8 shadow-2xl border border-slate-200 space-y-6 relative animate-in fade-in zoom-in-95 duration-200">
+              <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-8 shadow-2xl border border-slate-200 space-y-6 relative">
                 <button
                   onClick={() => setPremiumModalCapsule(null)}
                   className="absolute top-5 right-5 w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center font-bold"
@@ -1032,7 +1173,7 @@
                     Débloque l'intégralité du programme !
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-600">
-                    Tu as sélectionné la capsule <strong className="text-slate-900">« {premiumModalCapsule.title} »</strong>.
+                    Tu as sélectionné <strong className="text-slate-900">« {premiumModalCapsule.title} »</strong>.
                     Choisis ta formule pour accéder à toutes les vidéos, fiches PDF et quiz 20/20.
                   </p>
                 </div>
@@ -1049,7 +1190,7 @@
                           key={plan.id}
                           onClick={() => setSelectedPlanCode(plan.code)}
                           className={`p-4 rounded-2xl border-2 text-left transition-all ${
-                            (chosenPlan?.code === plan.code)
+                            chosenPlan?.code === plan.code
                               ? 'border-emerald-600 bg-emerald-50/80 shadow-sm'
                               : 'border-slate-200 hover:border-slate-300'
                           }`}
@@ -1114,31 +1255,39 @@
             </div>
           )}
 
-          {/* Sélection Niveau & Progression */}
+          {/* Niveau scolaire & Progression */}
           <div className="bg-white p-5 sm:p-6 rounded-3xl border border-slate-200/80 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-6">
             <div className="space-y-3">
               <div className="flex items-center gap-2 text-xs font-bold text-slate-500 uppercase tracking-wider">
                 <Icon name="GraduationCap" className="w-4 h-4 text-emerald-600" />
-                <span>Sélection du niveau scolaire</span>
+                <span>{isStudentRestrictedToLevel ? 'Ma classe inscrite' : 'Sélection du niveau scolaire'}</span>
               </div>
-              <div className="flex flex-wrap gap-2">
-                {db.levels.map((lvl) => (
-                  <button
-                    key={lvl.id}
-                    onClick={() => {
-                      setSelectedLevelId(lvl.id);
-                      setSelectedSubjectId(null);
-                    }}
-                    className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition-all ${
-                      selectedLevelId === lvl.id
-                        ? 'bg-slate-900 text-white shadow-sm'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    {lvl.name}
-                  </button>
-                ))}
-              </div>
+
+              {isStudentRestrictedToLevel ? (
+                <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs sm:text-sm font-extrabold shadow-sm">
+                  <span>{currentLevelObj?.name || 'Classe assignée'}</span>
+                  <span className="text-[11px] font-medium text-emerald-300">• Programme dédié</span>
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {db.levels.map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      onClick={() => {
+                        setSelectedLevelId(lvl.id);
+                        setSelectedSubjectId(null);
+                      }}
+                      className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-extrabold transition-all ${
+                        activeLevelId === lvl.id
+                          ? 'bg-slate-900 text-white shadow-sm'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {lvl.name}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="lg:w-72 p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 space-y-2">
@@ -1183,7 +1332,7 @@
           ) : (
             <div className="space-y-6">
               {modulesForSubject.map((mod) => {
-                const modUnlocked = currentUser ? isModuleUnlocked(currentUser.id, mod.id) : mod.order_index === 1;
+                const modUnlocked = currentUser ? isModuleUnlocked(currentUser.id, mod.id) : true;
                 const capsulesInMod = db.capsules
                   .filter((c) => c.module_id === mod.id)
                   .sort((a, b) => a.order_index - b.order_index);
@@ -1221,7 +1370,7 @@
                       {capsulesInMod.map((cap) => {
                         const seqUnlocked = currentUser
                           ? isCapsuleUnlocked(currentUser.id, cap.id)
-                          : mod.order_index === 1 && cap.order_index === 1;
+                          : cap.order_index === 1;
 
                         const hasAccessToContent = cap.is_free_preview || isPremiumActive;
                         const canOpen = seqUnlocked && hasAccessToContent;
@@ -1338,7 +1487,8 @@
       isPremiumActive,
       capsuleId,
       callSupabaseRpc,
-      onRefreshProgress,
+      onOptimisticProgress,
+      onSubscriptionExpired,
       notify,
       onBack,
       onSelectNextCapsule,
@@ -1356,9 +1506,11 @@
 
       const nextCapsule = useMemo(() => {
         if (!capsule) return null;
-        return db.capsules
-          .filter((c) => c.module_id === capsule.module_id && c.order_index > capsule.order_index)
-          .sort((a, b) => a.order_index - b.order_index)[0] || null;
+        return (
+          db.capsules
+            .filter((c) => c.module_id === capsule.module_id && c.order_index > capsule.order_index)
+            .sort((a, b) => a.order_index - b.order_index)[0] || null
+        );
       }, [db.capsules, capsule]);
 
       const currentProgress = useMemo(() => {
@@ -1384,6 +1536,11 @@
               }),
             ]);
 
+            if (contentRes && contentRes.locked) {
+              onSubscriptionExpired?.();
+              return;
+            }
+
             if (contentRes && contentRes.success && !contentRes.locked) {
               setDriveContent(contentRes);
             }
@@ -1391,9 +1548,8 @@
               setQuizQuestions(quizRes.questions);
             }
           } else {
-            // Mode aperçu gratuit visiteur sans compte connecté
             const res = await fetch(
-              `${SUPABASE_URL}/rest/v1/capsules?select=*&id=eq.${capsuleId}`,
+              `${SUPABASE_URL}/rest/v1/capsules?select=id,title,video_drive_id,pdf_drive_id,exercises_drive_id&id=eq.${capsuleId}&is_free_preview=eq.true`,
               {
                 headers: {
                   apikey: SUPABASE_ANON_KEY,
@@ -1407,7 +1563,7 @@
             }
           }
         } catch (err) {
-          notify('Erreur lors du chargement du contenu de la capsule : ' + err.message, 'error');
+          notify('Erreur lors du chargement de la capsule : ' + err.message, 'error');
         } finally {
           setIsLoadingCapsule(false);
         }
@@ -1424,7 +1580,7 @@
       const handleSubmitQuiz = async (e) => {
         e.preventDefault();
         if (!currentUser) {
-          notify('Connecte-toi avec ton code à 4 caractères pour passer le quiz et enregistrer ton 20/20 !', 'error');
+          notify('Connecte-toi avec ton code à 4 caractères pour passer le quiz !', 'error');
           return;
         }
 
@@ -1456,7 +1612,20 @@
               isCompleted: rpcRes.capsule_validated,
             });
 
-            await Promise.all([loadCapsuleData(), onRefreshProgress()]);
+            onOptimisticProgress(
+              currentUser.id,
+              capsuleId,
+              rpcRes.score_out_of_20,
+              Boolean(rpcRes.capsule_validated)
+            );
+
+            const quizRes = await callSupabaseRpc('get_capsule_quiz_for_student', {
+              p_user_id: currentUser.id,
+              p_capsule_id: capsuleId,
+            });
+            if (quizRes && quizRes.success && Array.isArray(quizRes.questions)) {
+              setQuizQuestions(quizRes.questions);
+            }
 
             if (rpcRes.capsule_validated) {
               notify('Félicitations ! Note parfaite de 20/20 ! La suite est débloquée.', 'success');
@@ -1558,7 +1727,7 @@
           <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
             {isLoadingCapsule ? (
               <div className="p-16 text-center text-sm font-bold text-slate-500">
-                Chargement des ressources Google Drive et du quiz...
+                Chargement des ressources...
               </div>
             ) : (
               <>
@@ -1598,11 +1767,11 @@
                           </div>
                         </div>
 
-                        {/* Conteneur bord-à-bord sur mobile pour éviter le rognage */}
                         <div className="-mx-3 sm:mx-0">
                           <div className="relative w-full aspect-video sm:rounded-2xl overflow-hidden bg-slate-950 border-y sm:border border-slate-800 shadow-inner">
                             <iframe
                               id="capsule-video-iframe"
+                              loading="lazy"
                               title={capsule.title}
                               src={`https://drive.google.com/file/d/${driveContent.video_drive_id}/preview`}
                               className="absolute inset-0 w-full h-full border-0"
@@ -1611,11 +1780,6 @@
                             />
                           </div>
                         </div>
-
-                        <p className="text-[11px] text-slate-500 flex items-center justify-center gap-1.5 sm:hidden pt-1">
-                          <Icon name="Smartphone" className="w-3.5 h-3.5 text-emerald-600 rotate-90" />
-                          <span>Astuce : clique sur <strong>Plein écran</strong> ou tourne ton téléphone à l'horizontale pour lire confortablement.</span>
-                        </p>
                       </>
                     ) : (
                       <div className="p-12 text-center text-slate-500 text-sm">
@@ -1643,6 +1807,7 @@
                         </div>
                         <div className="h-[520px] w-full rounded-2xl overflow-hidden bg-slate-100 border border-slate-200">
                           <iframe
+                            loading="lazy"
                             title="PDF Cours"
                             src={`https://drive.google.com/file/d/${driveContent.pdf_drive_id}/preview`}
                             className="w-full h-full"
@@ -1675,6 +1840,7 @@
                         </div>
                         <div className="h-[520px] w-full rounded-2xl overflow-hidden bg-slate-100 border border-slate-200">
                           <iframe
+                            loading="lazy"
                             title="PDF Exercices"
                             src={`https://drive.google.com/file/d/${driveContent.exercises_drive_id}/preview`}
                             className="w-full h-full"
@@ -1710,7 +1876,7 @@
                         <Icon name="Lock" className="w-10 h-10 text-amber-600 mx-auto" />
                         <h4 className="font-black text-slate-900">Connexion requise pour le Quiz 20/20</h4>
                         <p className="text-xs sm:text-sm text-slate-600 max-w-md mx-auto">
-                          Connecte-toi avec ton code personnel à 4 caractères pour passer l'évaluation et débloquer la suite du programme.
+                          Connecte-toi avec ton code personnel à 4 caractères pour passer l'évaluation et débloquer la suite.
                         </p>
                       </div>
                     ) : (
@@ -1763,46 +1929,68 @@
                           </div>
                         ) : (
                           <form onSubmit={handleSubmitQuiz} className="space-y-6">
-                            {quizQuestions.map((q, idx) => (
-                              <div key={q.question_id} className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                                <div className="font-extrabold text-sm sm:text-base text-slate-900">
-                                  <span className="text-emerald-700 mr-2">Question {idx + 1}.</span>
-                                  {q.question_text}
-                                </div>
+                            {quizQuestions.map((q, idx) => {
+                              const isRetry = Number(q.attempts_count || 0) > 0 || Boolean(lastQuizFeedback);
+                              return (
+                                <div key={q.question_id} className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="font-extrabold text-sm sm:text-base text-slate-900">
+                                      <span className="text-emerald-700 mr-2">Question {idx + 1}.</span>
+                                      {q.question_text}
+                                    </div>
+                                    {isRetry && (
+                                      <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold shrink-0">
+                                        Reprise {q.attempts_count ? `(Essai #${Number(q.attempts_count) + 1})` : ''}
+                                      </span>
+                                    )}
+                                  </div>
 
-                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                                  {(Array.isArray(q.options) ? q.options : []).map((opt, optIdx) => {
-                                    const isSelected = selectedAnswers[q.question_id] === optIdx;
-                                    return (
-                                      <button
-                                        type="button"
-                                        key={optIdx}
-                                        onClick={() =>
-                                          setSelectedAnswers((prev) => ({
-                                            ...prev,
-                                            [q.question_id]: optIdx,
-                                          }))
-                                        }
-                                        className={`p-3.5 rounded-xl border-2 text-left text-xs sm:text-sm font-semibold transition-all flex items-center gap-3 ${
-                                          isSelected
-                                            ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
-                                            : 'border-slate-200 bg-white hover:border-slate-300 text-slate-700'
-                                        }`}
-                                      >
-                                        <span
-                                          className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
-                                            isSelected ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600'
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                    {(Array.isArray(q.options) ? q.options : []).map((opt, optIdx) => {
+                                      const isSelected = selectedAnswers[q.question_id] === optIdx;
+                                      return (
+                                        <button
+                                          type="button"
+                                          key={optIdx}
+                                          onClick={() =>
+                                            setSelectedAnswers((prev) => ({
+                                              ...prev,
+                                              [q.question_id]: optIdx,
+                                            }))
+                                          }
+                                          className={`p-3.5 rounded-xl border-2 text-left text-xs sm:text-sm font-semibold transition-all flex items-center gap-3 ${
+                                            isSelected
+                                              ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                                              : 'border-slate-200 bg-white hover:border-slate-300 text-slate-700'
                                           }`}
                                         >
-                                          {String.fromCharCode(65 + optIdx)}
+                                          <span
+                                            className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
+                                              isSelected ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600'
+                                            }`}
+                                          >
+                                            {String.fromCharCode(65 + optIdx)}
+                                          </span>
+                                          <span>{opt}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+
+                                  {isRetry && q.explanation && (
+                                    <div className="mt-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs sm:text-sm flex items-start gap-2.5">
+                                      <Icon name="Lightbulb" className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                      <div>
+                                        <span className="font-extrabold block text-amber-800">
+                                          Indice pour t'aider à corriger :
                                         </span>
-                                        <span>{opt}</span>
-                                      </button>
-                                    );
-                                  })}
+                                        <p className="mt-0.5 leading-relaxed">{q.explanation}</p>
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
-                              </div>
-                            ))}
+                              );
+                            })}
 
                             <button
                               type="submit"
@@ -1827,11 +2015,22 @@
     }
 
     // ============================================================================
-    // VUE 4 : ESPACE ADMINISTRATEUR / GÉRANT (100% SUPABASE)
+    // VUE 4 : ESPACE ADMINISTRATEUR / GÉRANT (INTERFACE ENRICHIE & OPTIMISÉE)
     // ============================================================================
-    function AdminDashboardView({ db, callSupabaseRpc, onRefreshAdmin, notify }) {
+    function AdminDashboardView({
+      db,
+      callSupabaseRpc,
+      onRefreshUsers,
+      onLoadFullCapsules,
+      onRefreshCatalog,
+      notify,
+    }) {
       const [adminTab, setAdminTab] = useState('students');
       const [searchQuery, setSearchQuery] = useState('');
+      const [statusFilter, setStatusFilter] = useState('all'); // all | active | pending | locked_device
+      const [levelFilter, setLevelFilter] = useState('all');
+      const [currentPage, setCurrentPage] = useState(1);
+      const PAGE_SIZE = 15;
 
       const [adminWhatsapp, setAdminWhatsapp] = useState(db.platform_settings.admin_whatsapp_number || '');
       const [waveNumber, setWaveNumber] = useState(db.platform_settings.wave_receiver_number || '');
@@ -1842,6 +2041,7 @@
       const [newCapPdfId, setNewCapPdfId] = useState('');
       const [newCapExId, setNewCapExId] = useState('');
       const [newCapFree, setNewCapFree] = useState(false);
+      const [busyUserId, setBusyUserId] = useState(null);
 
       useEffect(() => {
         setAdminWhatsapp(db.platform_settings.admin_whatsapp_number || '');
@@ -1854,42 +2054,116 @@
         }
       }, [db.modules, newCapModuleId]);
 
-      const studentsList = useMemo(() => {
-        return db.users.filter((u) =>
-          `${u.first_name} ${u.last_name} ${u.access_code} ${u.whatsapp_number}`
+      useEffect(() => {
+        if (adminTab === 'content') {
+          onLoadFullCapsules();
+        }
+      }, [adminTab]);
+
+      const stats = useMemo(() => {
+        const total = db.users.length;
+        const active = db.users.filter((u) => u.is_active).length;
+        const pending = total - active;
+        const linkedDevices = db.users.filter((u) => u.has_linked_device).length;
+        return { total, active, pending, linkedDevices };
+      }, [db.users]);
+
+      const filteredStudents = useMemo(() => {
+        return db.users.filter((u) => {
+          const matchesSearch = `${u.first_name} ${u.last_name} ${u.access_code} ${u.whatsapp_number}`
             .toLowerCase()
-            .includes(searchQuery.toLowerCase())
-        );
-      }, [db.users, searchQuery]);
+            .includes(searchQuery.toLowerCase());
+          const matchesStatus =
+            statusFilter === 'all'
+              ? true
+              : statusFilter === 'active'
+              ? Boolean(u.is_active)
+              : statusFilter === 'pending'
+              ? !u.is_active
+              : statusFilter === 'locked_device'
+              ? Boolean(u.has_linked_device)
+              : true;
+          const matchesLevel = levelFilter === 'all' ? true : u.level_name === levelFilter;
+          return matchesSearch && matchesStatus && matchesLevel;
+        });
+      }, [db.users, searchQuery, statusFilter, levelFilter]);
+
+      const totalPages = Math.max(1, Math.ceil(filteredStudents.length / PAGE_SIZE));
+      const paginatedStudents = useMemo(() => {
+        const start = (currentPage - 1) * PAGE_SIZE;
+        return filteredStudents.slice(start, start + PAGE_SIZE);
+      }, [filteredStudents, currentPage]);
+
+      useEffect(() => {
+        setCurrentPage(1);
+      }, [searchQuery, statusFilter, levelFilter]);
+
+      const copyToClipboard = (text) => {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        document.body.appendChild(textarea);
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+        notify(`Code ${text} copié !`, 'success');
+      };
 
       const activateStudent = async (userId, durationDays) => {
+        setBusyUserId(userId);
         try {
           await callSupabaseRpc('admin_activate_access_for_duration', {
             p_user_id: userId,
             p_duration_days: durationDays,
             p_wave_ref: null,
           });
-          await onRefreshAdmin();
+          await onRefreshUsers();
           notify(
             durationDays === null
-              ? 'Accès Unique (illimité) activé dans Supabase !'
-              : `Accès Mensuel (${durationDays} jours) activé dans Supabase !`,
+              ? 'Accès Unique (illimité) activé !'
+              : `Accès Mensuel (${durationDays} jours) activé !`,
             'success'
           );
         } catch (err) {
           notify('Erreur activation : ' + err.message, 'error');
+        } finally {
+          setBusyUserId(null);
         }
       };
 
       const resetDevice = async (userId) => {
+        setBusyUserId(userId);
         try {
           await callSupabaseRpc('admin_reset_student_device', {
             p_user_id: userId,
           });
-          await onRefreshAdmin();
+          await onRefreshUsers();
           notify("Appareil réinitialisé ! L'élève peut se connecter sur son nouveau téléphone.", 'success');
         } catch (err) {
           notify('Erreur réinitialisation : ' + err.message, 'error');
+        } finally {
+          setBusyUserId(null);
+        }
+      };
+
+      const toggleStudentLearningMode = async (userId, currentMode) => {
+        const nextMode = currentMode === 'guided' ? 'flexible' : 'guided';
+        setBusyUserId(userId);
+        try {
+          await callSupabaseRpc('admin_set_student_learning_mode', {
+            p_user_id: userId,
+            p_learning_mode: nextMode,
+          });
+          await onRefreshUsers();
+          notify(
+            nextMode === 'guided'
+              ? 'Parcours strict (Guidé) activé silencieusement pour cet élève.'
+              : 'Parcours établissement (Flexible) activé pour cet élève.',
+            'success'
+          );
+        } catch (err) {
+          notify('Erreur changement de mode : ' + err.message, 'error');
+        } finally {
+          setBusyUserId(null);
         }
       };
 
@@ -1902,7 +2176,7 @@
             p_new_price_fcfa: price,
             p_new_duration_days: null,
           });
-          await onRefreshAdmin();
+          await onRefreshCatalog();
           notify('Tarif mis à jour dans la base de données.', 'success');
         } catch (err) {
           notify('Erreur mise à jour tarif : ' + err.message, 'error');
@@ -1932,7 +2206,7 @@
             } catch {}
             throw new Error(`Mise à jour refusée par Supabase${detail ? ` (${detail})` : ''}.`);
           }
-          await onRefreshAdmin();
+          await onRefreshCatalog();
           notify('Paramètres WhatsApp & Wave enregistrés.', 'success');
         } catch (err) {
           notify(err.message, 'error');
@@ -1941,8 +2215,12 @@
 
       const handleAddCapsule = async (e) => {
         e.preventDefault();
-        if (!newCapModuleId || !newCapTitle.trim() || !newCapVideoId.trim() || !newCapPdfId.trim()) {
-          notify('Remplis le module, le titre, l’ID Vidéo Drive et l’ID PDF Drive.', 'error');
+        const cleanVideoId = extractDriveId(newCapVideoId);
+        const cleanPdfId = extractDriveId(newCapPdfId);
+        const cleanExId = extractDriveId(newCapExId);
+
+        if (!newCapModuleId || !newCapTitle.trim() || !cleanVideoId || !cleanPdfId) {
+          notify('Remplis le module, le titre, la vidéo Drive et le PDF Drive.', 'error');
           return;
         }
 
@@ -1961,9 +2239,9 @@
               module_id: newCapModuleId,
               title: newCapTitle.trim(),
               order_index: nextOrder,
-              video_drive_id: newCapVideoId.trim(),
-              pdf_drive_id: newCapPdfId.trim(),
-              exercises_drive_id: newCapExId.trim() || null,
+              video_drive_id: cleanVideoId,
+              pdf_drive_id: cleanPdfId,
+              exercises_drive_id: cleanExId || null,
               is_free_preview: newCapFree,
             }),
           });
@@ -1976,7 +2254,7 @@
             throw new Error(`Ajout refusé par Supabase${detail ? ` (${detail})` : ''}.`);
           }
 
-          await onRefreshAdmin();
+          await Promise.all([onLoadFullCapsules(), onRefreshCatalog()]);
           setNewCapTitle('');
           setNewCapVideoId('');
           setNewCapPdfId('');
@@ -1990,14 +2268,15 @@
 
       return (
         <div className="space-y-6">
-          <div className="bg-slate-900 text-white p-6 rounded-3xl flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-lg">
+          {/* En-tête Admin */}
+          <div className="bg-slate-900 text-white p-6 rounded-3xl flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-lg">
             <div>
               <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
                 Administration Jàngal 20
               </span>
               <h1 className="text-2xl font-black mt-1">Tableau de Bord Gérant</h1>
               <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
-                Active les paiements Wave, envoie les confirmations WhatsApp et gère les capsules Drive.
+                Gestion des inscriptions, activations Wave, confirmations WhatsApp et capsules Drive.
               </p>
             </div>
 
@@ -2009,7 +2288,7 @@
                 }`}
               >
                 <Icon name="Users" className="w-4 h-4" />
-                <span>Élèves & Activations ({studentsList.length})</span>
+                <span>Élèves ({stats.total})</span>
               </button>
               <button
                 onClick={() => setAdminTab('plans')}
@@ -2027,21 +2306,118 @@
                 }`}
               >
                 <Icon name="Layers" className="w-4 h-4" />
-                <span>Capsules Google Drive</span>
+                <span>Capsules Drive ({db.capsules.length})</span>
               </button>
             </div>
           </div>
 
+          {/* Cartes Statistiques (KPI) */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <button
+              onClick={() => {
+                setAdminTab('students');
+                setStatusFilter('all');
+              }}
+              className={`p-4 sm:p-5 rounded-2xl border text-left transition-all ${
+                statusFilter === 'all' && adminTab === 'students'
+                  ? 'bg-white border-slate-900 shadow-md'
+                  : 'bg-white border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <div className="text-xs font-bold text-slate-500">Total Inscrits</div>
+              <div className="text-2xl sm:text-3xl font-black text-slate-900 mt-1">{stats.total}</div>
+            </button>
+
+            <button
+              onClick={() => {
+                setAdminTab('students');
+                setStatusFilter('active');
+              }}
+              className={`p-4 sm:p-5 rounded-2xl border text-left transition-all ${
+                statusFilter === 'active' && adminTab === 'students'
+                  ? 'bg-emerald-50 border-emerald-600 shadow-md'
+                  : 'bg-white border-slate-200 hover:border-emerald-300'
+              }`}
+            >
+              <div className="text-xs font-bold text-emerald-700">Comptes Actifs</div>
+              <div className="text-2xl sm:text-3xl font-black text-emerald-700 mt-1">{stats.active}</div>
+            </button>
+
+            <button
+              onClick={() => {
+                setAdminTab('students');
+                setStatusFilter('pending');
+              }}
+              className={`p-4 sm:p-5 rounded-2xl border text-left transition-all ${
+                statusFilter === 'pending' && adminTab === 'students'
+                  ? 'bg-amber-50 border-amber-500 shadow-md'
+                  : 'bg-white border-slate-200 hover:border-amber-300'
+              }`}
+            >
+              <div className="text-xs font-bold text-amber-700">En attente Wave</div>
+              <div className="text-2xl sm:text-3xl font-black text-amber-700 mt-1">{stats.pending}</div>
+            </button>
+
+            <button
+              onClick={() => {
+                setAdminTab('students');
+                setStatusFilter('locked_device');
+              }}
+              className={`p-4 sm:p-5 rounded-2xl border text-left transition-all ${
+                statusFilter === 'locked_device' && adminTab === 'students'
+                  ? 'bg-sky-50 border-sky-600 shadow-md'
+                  : 'bg-white border-slate-200 hover:border-sky-300'
+              }`}
+            >
+              <div className="text-xs font-bold text-sky-700">Appareils Liés</div>
+              <div className="text-2xl sm:text-3xl font-black text-sky-700 mt-1">{stats.linkedDevices}</div>
+            </button>
+          </div>
+
           {adminTab === 'students' && (
             <div className="bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
-              <div className="p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <h2 className="font-black text-slate-900">Suivi des inscriptions & codes d'accès</h2>
+              {/* Barre de recherche et filtres */}
+              <div className="p-5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value)}
+                    className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-slate-50 outline-none"
+                  >
+                    <option value="all">Tous les statuts ({stats.total})</option>
+                    <option value="active">Actifs uniquement ({stats.active})</option>
+                    <option value="pending">En attente Wave ({stats.pending})</option>
+                    <option value="locked_device">Avec appareil lié ({stats.linkedDevices})</option>
+                  </select>
+
+                  <select
+                    value={levelFilter}
+                    onChange={(e) => setLevelFilter(e.target.value)}
+                    className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-bold bg-slate-50 outline-none"
+                  >
+                    <option value="all">Toutes les classes</option>
+                    {db.levels.map((l) => (
+                      <option key={l.id} value={l.name}>
+                        {l.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    onClick={onRefreshUsers}
+                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Icon name="RefreshCw" className="w-3.5 h-3.5" />
+                    <span>Actualiser</span>
+                  </button>
+                </div>
+
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Rechercher par nom, code ou numéro..."
-                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm w-full sm:w-80 outline-none focus:border-emerald-600"
+                  placeholder="Rechercher nom, code (ex: K7M2) ou téléphone..."
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm w-full lg:w-80 outline-none focus:border-emerald-600"
                 />
               </div>
 
@@ -2051,109 +2427,158 @@
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-extrabold uppercase text-slate-500">
                       <th className="py-3.5 px-4">Élève & Classe</th>
                       <th className="py-3.5 px-4">Code 4 car.</th>
-                      <th className="py-3.5 px-4">Formule</th>
+                      <th className="py-3.5 px-4">Progression</th>
                       <th className="py-3.5 px-4">Statut</th>
                       <th className="py-3.5 px-4">WhatsApp Direct</th>
                       <th className="py-3.5 px-4 text-right">Actions Gérant</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs sm:text-sm">
-                    {studentsList.length === 0 ? (
+                    {paginatedStudents.length === 0 ? (
                       <tr>
                         <td colSpan={6} className="py-10 text-center text-slate-500">
-                          Aucun élève inscrit pour le moment.
+                          Aucun élève trouvé pour ces critères.
                         </td>
                       </tr>
                     ) : (
-                      studentsList.map((st) => (
-                        <tr key={st.user_id} className="hover:bg-slate-50/70">
-                          <td className="py-4 px-4">
-                            <div className="font-bold text-slate-900">
-                              {st.first_name} {st.last_name}
-                            </div>
-                            <div className="text-xs text-slate-500">
-                              {st.level_name || '-'} • {st.whatsapp_number}
-                            </div>
-                          </td>
-                          <td className="py-4 px-4">
-                            <span className="font-mono font-black text-sm px-2.5 py-1 rounded-lg bg-slate-900 text-amber-400">
-                              {st.access_code}
-                            </span>
-                          </td>
-                          <td className="py-4 px-4">
-                            <div className="font-semibold text-slate-800">{st.plan_name || '-'}</div>
-                            <div className="text-xs text-slate-500">
-                              {st.validated_capsules || 0} / {st.total_capsules_in_level || 0} capsules
-                            </div>
-                          </td>
-                          <td className="py-4 px-4">
-                            {st.is_active ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
-                                <Icon name="Check" className="w-3.5 h-3.5" /> Actif
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold">
-                                En attente Wave
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-4 px-4">
-                            <div className="flex flex-wrap gap-1.5">
-                              {st.whatsapp_send_wave_url && (
-                                <a
-                                  href={st.whatsapp_send_wave_url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="px-2.5 py-1.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 font-bold text-xs inline-flex items-center gap-1"
-                                >
-                                  <Icon name="MessageCircle" className="w-3.5 h-3.5" />
-                                  <span>N° Wave</span>
-                                </a>
-                              )}
-                              {st.whatsapp_confirm_active_url && (
-                                <a
-                                  href={st.whatsapp_confirm_active_url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-bold text-xs inline-flex items-center gap-1"
-                                >
-                                  <Icon name="MessageCircle" className="w-3.5 h-3.5" />
-                                  <span>Confirmer</span>
-                                </a>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-4 px-4 text-right">
-                            <div className="flex flex-wrap justify-end gap-1.5">
+                      paginatedStudents.map((st) => {
+                        const isBusy = busyUserId === st.user_id;
+                        return (
+                          <tr key={st.user_id} className="hover:bg-slate-50/70">
+                            <td className="py-3.5 px-4">
+                              <div className="font-bold text-slate-900">
+                                {st.first_name} {st.last_name}
+                              </div>
+                              <div className="text-xs text-slate-500">
+                                {st.level_name || '-'} • {st.whatsapp_number}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
                               <button
-                                onClick={() => activateStudent(st.user_id, 30)}
-                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs"
+                                type="button"
+                                onClick={() => copyToClipboard(st.access_code)}
+                                title="Cliquer pour copier le code"
+                                className="font-mono font-black text-sm px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-amber-400 inline-flex items-center gap-1.5"
                               >
-                                Activer 30j
+                                <span>{st.access_code}</span>
                               </button>
-                              <button
-                                onClick={() => activateStudent(st.user_id, null)}
-                                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs"
-                              >
-                                Activer Unique
-                              </button>
-                              {st.has_linked_device && (
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <div className="font-semibold text-slate-800">{st.plan_name || '-'}</div>
+                              <div className="text-xs text-slate-500">
+                                {st.validated_capsules || 0} / {st.total_capsules_in_level || 0} capsules
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {st.is_active ? (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
+                                  <Icon name="Check" className="w-3.5 h-3.5" /> Actif
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-bold">
+                                  En attente Wave
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              <div className="flex flex-wrap gap-1.5">
+                                {st.whatsapp_send_wave_url && (
+                                  <a
+                                    href={st.whatsapp_send_wave_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="px-2.5 py-1.5 rounded-lg bg-sky-50 text-sky-700 hover:bg-sky-100 font-bold text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Icon name="MessageCircle" className="w-3.5 h-3.5" />
+                                    <span>N° Wave</span>
+                                  </a>
+                                )}
+                                {st.whatsapp_confirm_active_url && (
+                                  <a
+                                    href={st.whatsapp_confirm_active_url}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 font-bold text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Icon name="MessageCircle" className="w-3.5 h-3.5" />
+                                    <span>Confirmer</span>
+                                  </a>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="flex flex-wrap justify-end gap-1.5">
                                 <button
-                                  onClick={() => resetDevice(st.user_id)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-800 font-bold text-xs inline-flex items-center gap-1"
+                                  disabled={isBusy}
+                                  onClick={() => toggleStudentLearningMode(st.user_id, st.learning_mode || 'flexible')}
+                                  title="Basculer silencieusement entre Parcours Libre (Établissement) et Parcours Strict (Guidé)"
+                                  className={`px-2.5 py-1.5 rounded-lg font-bold text-xs inline-flex items-center gap-1 transition-colors ${
+                                    st.learning_mode === 'guided'
+                                      ? 'bg-purple-100 hover:bg-purple-200 text-purple-800'
+                                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                                  }`}
                                 >
-                                  <Icon name="RefreshCw" className="w-3 h-3" />
-                                  <span>Reset Appareil</span>
+                                  <Icon name={st.learning_mode === 'guided' ? 'Lock' : 'Layers'} className="w-3 h-3" />
+                                  <span>{st.learning_mode === 'guided' ? 'Mode Guidé' : 'Mode Libre'}</span>
                                 </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      ))
+                                <button
+                                  disabled={isBusy}
+                                  onClick={() => activateStudent(st.user_id, 30)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs"
+                                >
+                                  Activer 30j
+                                </button>
+                                <button
+                                  disabled={isBusy}
+                                  onClick={() => activateStudent(st.user_id, null)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white font-bold text-xs"
+                                >
+                                  Unique
+                                </button>
+                                {st.has_linked_device && (
+                                  <button
+                                    disabled={isBusy}
+                                    onClick={() => resetDevice(st.user_id)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-100 hover:bg-rose-200 disabled:opacity-50 text-rose-800 font-bold text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Icon name="RefreshCw" className="w-3 h-3" />
+                                    <span>Reset Appareil</span>
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
+
+              {/* Pagination */}
+              {totalPages > 1 && (
+                <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
+                  <span>
+                    Page <strong>{currentPage}</strong> sur <strong>{totalPages}</strong> ({filteredStudents.length} élèves)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      disabled={currentPage === 1}
+                      onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 disabled:opacity-40 font-bold hover:bg-slate-50"
+                    >
+                      Précédent
+                    </button>
+                    <button
+                      disabled={currentPage === totalPages}
+                      onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 disabled:opacity-40 font-bold hover:bg-slate-50"
+                    >
+                      Suivant
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -2228,6 +2653,9 @@
                   <Icon name="Plus" className="w-5 h-5 text-emerald-600" />
                   <span>Ajouter une Capsule Google Drive</span>
                 </h3>
+                <p className="text-xs text-slate-500">
+                  Astuce : vous pouvez coller directement le lien complet Google Drive, l'ID sera extrait automatiquement.
+                </p>
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Module cible</label>
@@ -2257,38 +2685,38 @@
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">ID Vidéo Google Drive *</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo Google Drive *</label>
                   <input
                     type="text"
                     required
                     value={newCapVideoId}
                     onChange={(e) => setNewCapVideoId(e.target.value)}
-                    placeholder="ID du fichier vidéo Google Drive"
+                    placeholder="https://drive.google.com/file/d/... ou ID"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">ID Cours PDF Google Drive *</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Cours PDF Google Drive *</label>
                   <input
                     type="text"
                     required
                     value={newCapPdfId}
                     onChange={(e) => setNewCapPdfId(e.target.value)}
-                    placeholder="ID du fichier PDF Google Drive"
+                    placeholder="https://drive.google.com/file/d/... ou ID"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
                   />
                 </div>
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    ID Exercices Google Drive (Optionnel)
+                    Lien ou ID Exercices Google Drive (Optionnel)
                   </label>
                   <input
                     type="text"
                     value={newCapExId}
                     onChange={(e) => setNewCapExId(e.target.value)}
-                    placeholder="ID Drive de la fiche d'exercices"
+                    placeholder="Lien ou ID de la fiche d'exercices"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
                   />
                 </div>
@@ -2315,7 +2743,7 @@
                 <h3 className="text-lg font-black text-slate-900">
                   Catalogue actuel ({db.capsules.length} capsules)
                 </h3>
-                <div className="divide-y divide-slate-100">
+                <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto pr-1">
                   {db.capsules.map((cap) => {
                     const mod = db.modules.find((m) => m.id === cap.module_id);
                     return (
@@ -2325,12 +2753,12 @@
                           <div className="font-bold text-sm text-slate-900">{cap.title}</div>
                           {cap.video_drive_id && (
                             <div className="text-[11px] font-mono text-slate-400">
-                              Drive Video: {cap.video_drive_id.slice(0, 18)}...
+                              ID Vidéo: {cap.video_drive_id.slice(0, 22)}...
                             </div>
                           )}
                         </div>
                         {cap.is_free_preview && (
-                          <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                          <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold shrink-0">
                             Aperçu gratuit
                           </span>
                         )}
@@ -2345,7 +2773,6 @@
       );
     }
 
-    // Rendu de l'application dans #root
     const root = ReactDOM.createRoot(document.getElementById('root'));
     root.render(<App />);
   </script>
