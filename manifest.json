@@ -1,0 +1,28 @@
+{
+  "id": "/Jang20/",
+  "name": "Jàngal 20 — Plateforme Éducative 20/20",
+  "short_name": "Jàngal 20",
+  "description": "Capsules vidéo, fiches de synthèse PDF et quiz 20/20 pour réussir le BFEM et le Baccalauréat.",
+  "start_url": "/Jang20/index.html",
+  "scope": "/Jang20/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f8fafc",
+  "theme_color": "#059669",
+  "lang": "fr",
+  "categories": ["education"],
+  "icons": [
+    {
+      "src": "/Jang20/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/Jang20/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
