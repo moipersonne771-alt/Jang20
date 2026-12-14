@@ -28,12 +28,73 @@
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <!-- Lucide Icons CDN -->
   <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- KaTeX pour les formules mathématiques (Maths / Physique-Chimie) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
 </head>
 <body class="min-h-screen bg-slate-50 text-slate-900 font-sans selection:bg-emerald-200 selection:text-emerald-950">
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect, useMemo, useCallback } = React;
+    const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+    // ============================================================================
+    // COMPOSANT DE RENDU MATHÉMATIQUE (KATEX : SUPPORTE $...$ ET $$...$$)
+    // ============================================================================
+    const MathText = React.memo(({ text, className = "" }) => {
+      const containerRef = useRef(null);
+
+      useEffect(() => {
+        if (containerRef.current && window.renderMathInElement) {
+          try {
+            window.renderMathInElement(containerRef.current, {
+              delimiters: [
+                { left: "$$", right: "$$", display: true },
+                { left: "$", right: "$", display: false },
+                { left: "\\(", right: "\\)", display: false },
+                { left: "\\[", right: "\\]", display: true },
+              ],
+              throwOnError: false,
+            });
+          } catch {}
+        }
+      }, [text]);
+
+      return (
+        <span ref={containerRef} className={className}>
+          {text}
+        </span>
+      );
+    });
+
+    // ============================================================================
+    // SUIVI LOCAL DE LA SÉRIE DE JOURS D'ÉTUDE (STREAK - 0 REQUÊTE SUPABASE)
+    // ============================================================================
+    const updateAndGetStudyStreak = (userId) => {
+      if (!userId) return 0;
+      try {
+        const key = `jangal20_streak_${userId}`;
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const yesterdayDate = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+        const raw = window.localStorage.getItem(key);
+        if (!raw) {
+          window.localStorage.setItem(key, JSON.stringify({ lastDate: todayStr, count: 1 }));
+          return 1;
+        }
+        const parsed = JSON.parse(raw);
+        if (parsed.lastDate === todayStr) return parsed.count || 1;
+        if (parsed.lastDate === yesterdayDate) {
+          const nextCount = (parsed.count || 1) + 1;
+          window.localStorage.setItem(key, JSON.stringify({ lastDate: todayStr, count: nextCount }));
+          return nextCount;
+        }
+        window.localStorage.setItem(key, JSON.stringify({ lastDate: todayStr, count: 1 }));
+        return 1;
+      } catch {
+        return 1;
+      }
+    };
 
     // ============================================================================
     // CACHE ICÔNES LUCIDE EN MÉMOIRE (ÉVITE LES RE-RENDERS SVG COÛTEUX)
@@ -379,6 +440,8 @@
           msg = `Bonjour, je viens de m'inscrire sur Jàngal 20 et je demande l'activation de mon accès.\n- Nom : ${data.firstName} ${data.lastName}\n- Niveau : ${data.levelName}\n- WhatsApp : ${data.whatsapp}\n- Mon code d'accès : ${data.accessCode}\n- Formule : ${data.planTitle} (${data.amount} FCFA)\nMerci de m'indiquer le numéro Wave pour le règlement.`;
         } else if (requestType === 'device_reset') {
           msg = `Bonjour, mon code (${data.accessCode}) est bloqué sur un ancien appareil. Pouvez-vous le réinitialiser ?\n- Nom : ${data.firstName} ${data.lastName}\n- WhatsApp : ${data.whatsapp}`;
+        } else if (requestType === 'renewal_request') {
+          msg = `Bonjour, je souhaite renouveler mon abonnement Jàngal 20 avant expiration.\n- Nom : ${data.firstName} ${data.lastName}\n- Code : ${data.accessCode}\n- Formule souhaitée : ${data.planTitle} (${data.amount} FCFA)`;
         } else {
           msg = `Bonjour, j'ai besoin d'aide sur Jàngal 20 (${data.firstName} ${data.lastName} - Code : ${data.accessCode}).`;
         }
@@ -657,6 +720,7 @@
                     db={db}
                     currentUser={currentUser}
                     isPremiumActive={isPremiumActive}
+                    subscriptionExpiresAt={subscriptionExpiresAt}
                     selectedLevelId={effectiveLevelId}
                     setSelectedLevelId={setSelectedLevelId}
                     selectedSubjectId={selectedSubjectId}
@@ -1078,6 +1142,7 @@
       db,
       currentUser,
       isPremiumActive,
+      subscriptionExpiresAt,
       selectedLevelId,
       setSelectedLevelId,
       selectedSubjectId,
@@ -1093,6 +1158,20 @@
     }) {
       const [premiumModalCapsule, setPremiumModalCapsule] = useState(null);
       const [selectedPlanCode, setSelectedPlanCode] = useState('');
+
+      const studyStreak = useMemo(
+        () => (currentUser ? updateAndGetStudyStreak(currentUser.id) : 0),
+        [currentUser]
+      );
+
+      // Détection d'expiration proche (J-3) pour inciter au renouvellement
+      const daysUntilExpiration = useMemo(() => {
+        if (!isPremiumActive || !subscriptionExpiresAt) return null;
+        const diffMs = new Date(subscriptionExpiresAt).getTime() - Date.now();
+        if (isNaN(diffMs) || diffMs <= 0) return null;
+        const days = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+        return days <= 3 ? days : null;
+      }, [isPremiumActive, subscriptionExpiresAt]);
 
       useEffect(() => {
         if (!selectedPlanCode && db.subscription_plans.length > 0) {
@@ -1149,9 +1228,67 @@
       const currentLevelObj = db.levels.find((l) => l.id === activeLevelId);
       const chosenPlan =
         db.subscription_plans.find((p) => p.code === selectedPlanCode) || db.subscription_plans[0];
+      const lowestPlanPrice = useMemo(() => {
+        if (!db.subscription_plans.length) return null;
+        return Math.min(...db.subscription_plans.map((p) => Number(p.price_fcfa) || 0));
+      }, [db.subscription_plans]);
+
+      const shareWhatsappUrl = useMemo(() => {
+        const text = `Salut ! Je révise mes cours du ${currentLevelObj?.name || 'BFEM/BAC'} sur Jàngal 20 avec des vidéos, fiches PDF et quiz 20/20. Inscris-toi gratuitement pour tester : ${window.location.origin}${window.location.pathname}`;
+        return `https://wa.me/?text=${encodeURIComponent(text)}`;
+      }, [currentLevelObj]);
 
       return (
         <div className="space-y-6">
+          {/* BANNIÈRE CONVERSION FREEMIUM (ÉLÈVE CONNECTÉ NON ACTIF) */}
+          {currentUser && !isPremiumActive && (
+            <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-slate-900 via-slate-800 to-emerald-950 text-white shadow-lg border border-slate-700/80 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="space-y-1">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-400/20 text-amber-300 text-[11px] font-extrabold uppercase tracking-wider">
+                  <Icon name="Sparkles" className="w-3.5 h-3.5" />
+                  <span>Mode Découverte • Code {currentUser.access_code}</span>
+                </div>
+                <h2 className="text-lg sm:text-xl font-black">
+                  Débloque 100 % des vidéos, fiches PDF et Quiz 20/20
+                  {lowestPlanPrice !== null ? ` dès ${lowestPlanPrice.toLocaleString()} FCFA` : ''} !
+                </h2>
+                <p className="text-xs sm:text-sm text-slate-300">
+                  Accès immédiat à tous les chapitres de <strong>{currentLevelObj?.name}</strong> après règlement Wave.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPremiumModalCapsule({ title: `Programme complet ${currentLevelObj?.name || ''}` })}
+                className="px-5 py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs sm:text-sm shadow-lg shrink-0 transition-all flex items-center justify-center gap-2"
+              >
+                <Icon name="Award" className="w-4 h-4" />
+                <span>Activer mon accès complet</span>
+              </button>
+            </div>
+          )}
+
+          {/* ALERTE PRÉVENTIVE EXPIRATION J-3 */}
+          {daysUntilExpiration !== null && (
+            <div className="p-4 sm:p-5 rounded-2xl bg-amber-50 border-2 border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <Icon name="AlertCircle" className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="text-xs sm:text-sm text-amber-950">
+                  <strong className="font-extrabold">
+                    Ton abonnement expire dans {daysUntilExpiration} jour{daysUntilExpiration > 1 ? 's' : ''} !
+                  </strong>{' '}
+                  Renouvelle maintenant pour éviter toute interruption de tes révisions.
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPremiumModalCapsule({ title: 'Renouvellement anticipé' })}
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs shrink-0"
+              >
+                Renouveler via Wave
+              </button>
+            </div>
+          )}
+
           {/* MODALE FORMULES D'ABONNEMENT */}
           {premiumModalCapsule && (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm">
@@ -1264,9 +1401,25 @@
               </div>
 
               {isStudentRestrictedToLevel ? (
-                <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs sm:text-sm font-extrabold shadow-sm">
-                  <span>{currentLevelObj?.name || 'Classe assignée'}</span>
-                  <span className="text-[11px] font-medium text-emerald-300">• Programme dédié</span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 text-white text-xs sm:text-sm font-extrabold shadow-sm">
+                    <span>{currentLevelObj?.name || 'Classe assignée'}</span>
+                    <span className="text-[11px] font-medium text-emerald-300">• Programme dédié</span>
+                  </div>
+                  {studyStreak > 0 && (
+                    <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 text-amber-800 border border-amber-200 text-xs font-extrabold">
+                      <span>🔥 {studyStreak} jour{studyStreak > 1 ? 's' : ''} de suite</span>
+                    </span>
+                  )}
+                  <a
+                    href={shareWhatsappUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold transition-colors"
+                  >
+                    <Icon name="MessageCircle" className="w-3.5 h-3.5" />
+                    <span>Inviter un camarade</span>
+                  </a>
                 </div>
               ) : (
                 <div className="flex flex-wrap gap-2">
@@ -1936,7 +2089,7 @@
                                   <div className="flex items-start justify-between gap-2">
                                     <div className="font-extrabold text-sm sm:text-base text-slate-900">
                                       <span className="text-emerald-700 mr-2">Question {idx + 1}.</span>
-                                      {q.question_text}
+                                      <MathText text={q.question_text} />
                                     </div>
                                     {isRetry && (
                                       <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-bold shrink-0">
@@ -1971,7 +2124,7 @@
                                           >
                                             {String.fromCharCode(65 + optIdx)}
                                           </span>
-                                          <span>{opt}</span>
+                                          <MathText text={opt} />
                                         </button>
                                       );
                                     })}
@@ -1984,7 +2137,9 @@
                                         <span className="font-extrabold block text-amber-800">
                                           Indice pour t'aider à corriger :
                                         </span>
-                                        <p className="mt-0.5 leading-relaxed">{q.explanation}</p>
+                                        <p className="mt-0.5 leading-relaxed">
+                                          <MathText text={q.explanation} />
+                                        </p>
                                       </div>
                                     </div>
                                   )}
@@ -2043,22 +2198,14 @@
       const [newCapFree, setNewCapFree] = useState(false);
       const [busyUserId, setBusyUserId] = useState(null);
 
-      useEffect(() => {
-        setAdminWhatsapp(db.platform_settings.admin_whatsapp_number || '');
-        setWaveNumber(db.platform_settings.wave_receiver_number || '');
-      }, [db.platform_settings]);
-
-      useEffect(() => {
-        if (!newCapModuleId && db.modules.length > 0) {
-          setNewCapModuleId(db.modules[0].id);
-        }
-      }, [db.modules, newCapModuleId]);
-
-      useEffect(() => {
-        if (adminTab === 'content') {
-          onLoadFullCapsules();
-        }
-      }, [adminTab]);
+      // États Éditeur de Quiz Admin
+      const [selectedQuizCapsuleId, setSelectedQuizCapsuleId] = useState('');
+      const [capsuleQuestionsAdmin, setCapsuleQuestionsAdmin] = useState([]);
+      const [isLoadingAdminQuiz, setIsLoadingAdminQuiz] = useState(false);
+      const [newQText, setNewQText] = useState('');
+      const [newQOpts, setNewQOpts] = useState(['', '', '', '']);
+      const [newQCorrectIdx, setNewQCorrectIdx] = useState(0);
+      const [newQExplanation, setNewQExplanation] = useState('');
 
       const stats = useMemo(() => {
         const total = db.users.length;
@@ -2070,21 +2217,16 @@
 
       const filteredStudents = useMemo(() => {
         return db.users.filter((u) => {
-          const matchesSearch = `${u.first_name} ${u.last_name} ${u.access_code} ${u.whatsapp_number}`
+          const matchesQuery = `${u.first_name} ${u.last_name} ${u.access_code} ${u.whatsapp_number}`
             .toLowerCase()
             .includes(searchQuery.toLowerCase());
           const matchesStatus =
-            statusFilter === 'all'
-              ? true
-              : statusFilter === 'active'
-              ? Boolean(u.is_active)
-              : statusFilter === 'pending'
-              ? !u.is_active
-              : statusFilter === 'locked_device'
-              ? Boolean(u.has_linked_device)
-              : true;
-          const matchesLevel = levelFilter === 'all' ? true : u.level_name === levelFilter;
-          return matchesSearch && matchesStatus && matchesLevel;
+            statusFilter === 'all' ||
+            (statusFilter === 'active' && u.is_active) ||
+            (statusFilter === 'pending' && !u.is_active) ||
+            (statusFilter === 'locked_device' && u.has_linked_device);
+          const matchesLevel = levelFilter === 'all' || u.level_name === levelFilter;
+          return matchesQuery && matchesStatus && matchesLevel;
         });
       }, [db.users, searchQuery, statusFilter, levelFilter]);
 
@@ -2099,13 +2241,155 @@
       }, [searchQuery, statusFilter, levelFilter]);
 
       const copyToClipboard = (text) => {
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-        notify(`Code ${text} copié !`, 'success');
+        try {
+          const el = document.createElement('textarea');
+          el.value = text;
+          document.body.appendChild(el);
+          el.select();
+          document.execCommand('copy');
+          document.body.removeChild(el);
+          notify(`Code ${text} copié !`, 'success');
+        } catch {
+          notify(`Code : ${text}`, 'info');
+        }
+      };
+
+      useEffect(() => {
+        setAdminWhatsapp(db.platform_settings.admin_whatsapp_number || '');
+        setWaveNumber(db.platform_settings.wave_receiver_number || '');
+      }, [db.platform_settings]);
+
+      useEffect(() => {
+        if (!newCapModuleId && db.modules.length > 0) {
+          setNewCapModuleId(db.modules[0].id);
+        }
+      }, [db.modules, newCapModuleId]);
+
+      useEffect(() => {
+        if (adminTab === 'content') {
+          onLoadFullCapsules();
+          if (!selectedQuizCapsuleId && db.capsules.length > 0) {
+            setSelectedQuizCapsuleId(db.capsules[0].id);
+          }
+        }
+      }, [adminTab]);
+
+      const loadQuestionsForAdminCapsule = async (capId) => {
+        if (!capId) return;
+        setIsLoadingAdminQuiz(true);
+        try {
+          const res = await fetch(
+            `${SUPABASE_URL}/rest/v1/quiz_questions?select=id,question_text,options,correct_option_index,explanation,order_index&capsule_id=eq.${capId}&order=order_index.asc`,
+            {
+              headers: {
+                apikey: SUPABASE_ANON_KEY,
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              },
+            }
+          );
+          const rows = await res.json();
+          setCapsuleQuestionsAdmin(Array.isArray(rows) ? rows : []);
+        } catch {
+          setCapsuleQuestionsAdmin([]);
+        } finally {
+          setIsLoadingAdminQuiz(false);
+        }
+      };
+
+      useEffect(() => {
+        if (adminTab === 'content' && selectedQuizCapsuleId) {
+          loadQuestionsForAdminCapsule(selectedQuizCapsuleId);
+        }
+      }, [adminTab, selectedQuizCapsuleId]);
+
+      const handleAddQuizQuestion = async (e) => {
+        e.preventDefault();
+        const cleanedOpts = newQOpts.map((o) => o.trim()).filter(Boolean);
+        if (!selectedQuizCapsuleId || !newQText.trim() || cleanedOpts.length < 2) {
+          notify('Saisis la question et au moins 2 choix de réponse.', 'error');
+          return;
+        }
+        const nextOrder =
+          capsuleQuestionsAdmin.reduce((max, q) => Math.max(max, Number(q.order_index) || 0), 0) + 1;
+        try {
+          const response = await fetch(`${SUPABASE_URL}/rest/v1/quiz_questions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            },
+            body: JSON.stringify({
+              capsule_id: selectedQuizCapsuleId,
+              question_text: newQText.trim(),
+              options: cleanedOpts,
+              correct_option_index: Number(newQCorrectIdx),
+              explanation: newQExplanation.trim() || null,
+              order_index: nextOrder,
+            }),
+          });
+          if (!response.ok) throw new Error('Ajout de question refusé par Supabase.');
+          setNewQText('');
+          setNewQOpts(['', '', '', '']);
+          setNewQCorrectIdx(0);
+          setNewQExplanation('');
+          await loadQuestionsForAdminCapsule(selectedQuizCapsuleId);
+          notify('Question ajoutée au Quiz !', 'success');
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
+
+      const handleDeleteQuizQuestion = async (questionId) => {
+        try {
+          const response = await fetch(`${SUPABASE_URL}/rest/v1/quiz_questions?id=eq.${questionId}`, {
+            method: 'DELETE',
+            headers: {
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            },
+          });
+          if (!response.ok) throw new Error('Suppression refusée par Supabase.');
+          await loadQuestionsForAdminCapsule(selectedQuizCapsuleId);
+          notify('Question supprimée.', 'success');
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
+
+      const exportStudentsCsv = () => {
+        const headers = ['Prenom', 'Nom', 'Classe', 'WhatsApp', 'Code', 'Formule', 'Statut', 'Mode', 'Capsules_Validees'];
+        const rows = filteredStudents.map((s) => [
+          s.first_name,
+          s.last_name,
+          s.level_name || '',
+          s.whatsapp_number,
+          s.access_code,
+          s.plan_name || '',
+          s.is_active ? 'Actif' : 'En attente Wave',
+          s.learning_mode || 'flexible',
+          `${s.validated_capsules || 0}/${s.total_capsules_in_level || 0}`,
+        ]);
+        const csvContent =
+          '\uFEFF' +
+          [headers, ...rows]
+            .map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(';'))
+            .join('\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `jangal20_eleves_${new Date().toISOString().slice(0, 10)}.csv`;
+        link.click();
+        URL.revokeObjectURL(url);
+        notify('Export CSV téléchargé !', 'success');
+      };
+
+      const buildReminderWaUrl = (st) => {
+        const cleanPhone = (st.whatsapp_number || '').replace(/[^0-9]/g, '');
+        const fullPhone = cleanPhone.startsWith('221') ? cleanPhone : `221${cleanPhone}`;
+        const msg = `Bonjour ${st.first_name}, ton code personnel Jàngal 20 (${st.access_code}) est bien créé ! Souhaites-tu de l'aide pour finaliser ton activation Wave (${db.platform_settings.wave_receiver_number}) et débloquer tous tes cours ?`;
+        return `https://wa.me/${fullPhone}?text=${encodeURIComponent(msg)}`;
       };
 
       const activateStudent = async (userId, durationDays) => {
@@ -2410,6 +2694,14 @@
                     <Icon name="RefreshCw" className="w-3.5 h-3.5" />
                     <span>Actualiser</span>
                   </button>
+
+                  <button
+                    onClick={exportStudentsCsv}
+                    className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Icon name="FileText" className="w-3.5 h-3.5" />
+                    <span>Export CSV ({filteredStudents.length})</span>
+                  </button>
                 </div>
 
                 <input
@@ -2491,6 +2783,17 @@
                                   >
                                     <Icon name="MessageCircle" className="w-3.5 h-3.5" />
                                     <span>N° Wave</span>
+                                  </a>
+                                )}
+                                {!st.is_active && (
+                                  <a
+                                    href={buildReminderWaUrl(st)}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 font-bold text-xs inline-flex items-center gap-1"
+                                  >
+                                    <Icon name="MessageCircle" className="w-3.5 h-3.5" />
+                                    <span>Relancer</span>
                                   </a>
                                 )}
                                 {st.whatsapp_confirm_active_url && (
@@ -2644,127 +2947,286 @@
           )}
 
           {adminTab === 'content' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-              <form
-                onSubmit={handleAddCapsule}
-                className="lg:col-span-5 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4 h-fit"
-              >
-                <h3 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                  <Icon name="Plus" className="w-5 h-5 text-emerald-600" />
-                  <span>Ajouter une Capsule Google Drive</span>
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Astuce : vous pouvez coller directement le lien complet Google Drive, l'ID sera extrait automatiquement.
-                </p>
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <form
+                  onSubmit={handleAddCapsule}
+                  className="lg:col-span-5 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4 h-fit"
+                >
+                  <h3 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                    <Icon name="Plus" className="w-5 h-5 text-emerald-600" />
+                    <span>Ajouter une Capsule Google Drive</span>
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Astuce : vous pouvez coller directement le lien complet Google Drive, l'ID sera extrait automatiquement.
+                  </p>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Module cible</label>
-                  <select
-                    value={newCapModuleId}
-                    onChange={(e) => setNewCapModuleId(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white"
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Module cible</label>
+                    <select
+                      value={newCapModuleId}
+                      onChange={(e) => setNewCapModuleId(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white"
+                    >
+                      {db.modules.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Titre de la capsule *</label>
+                    <input
+                      type="text"
+                      required
+                      value={newCapTitle}
+                      onChange={(e) => setNewCapTitle(e.target.value)}
+                      placeholder="Ex: Capsule 1.3 : Étude de branches infinies"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo Google Drive *</label>
+                    <input
+                      type="text"
+                      required
+                      value={newCapVideoId}
+                      onChange={(e) => setNewCapVideoId(e.target.value)}
+                      placeholder="https://drive.google.com/file/d/... ou ID"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Cours PDF Google Drive *</label>
+                    <input
+                      type="text"
+                      required
+                      value={newCapPdfId}
+                      onChange={(e) => setNewCapPdfId(e.target.value)}
+                      placeholder="https://drive.google.com/file/d/... ou ID"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">
+                      Lien ou ID Exercices Google Drive (Optionnel)
+                    </label>
+                    <input
+                      type="text"
+                      value={newCapExId}
+                      onChange={(e) => setNewCapExId(e.target.value)}
+                      placeholder="Lien ou ID de la fiche d'exercices"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
+                    />
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={newCapFree}
+                      onChange={(e) => setNewCapFree(e.target.checked)}
+                      className="rounded text-emerald-600"
+                    />
+                    <span>Offrir cette capsule en aperçu gratuit</span>
+                  </label>
+
+                  <button
+                    type="submit"
+                    className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-sm"
                   >
-                    {db.modules.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.title}
+                    Enregistrer la capsule
+                  </button>
+                </form>
+
+                <div className="lg:col-span-7 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                  <h3 className="text-lg font-black text-slate-900">
+                    Catalogue actuel ({db.capsules.length} capsules)
+                  </h3>
+                  <div className="divide-y divide-slate-100 max-h-[480px] overflow-y-auto pr-1">
+                    {db.capsules.map((cap) => {
+                      const mod = db.modules.find((m) => m.id === cap.module_id);
+                      const isSelectedForQuiz = selectedQuizCapsuleId === cap.id;
+                      return (
+                        <div
+                          key={cap.id}
+                          className={`py-3.5 px-3 rounded-xl flex items-center justify-between gap-3 transition-colors ${
+                            isSelectedForQuiz ? 'bg-emerald-50/70' : ''
+                          }`}
+                        >
+                          <div>
+                            <div className="text-[11px] font-bold text-emerald-700">{mod?.title}</div>
+                            <div className="font-bold text-sm text-slate-900">{cap.title}</div>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {cap.is_free_preview && (
+                              <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                                Gratuit
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setSelectedQuizCapsuleId(cap.id)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                                isSelectedForQuiz
+                                  ? 'bg-emerald-600 text-white'
+                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              Gérer Quiz
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* ÉDITEUR VISUEL DE QUIZ 20/20 */}
+              <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+                  <div>
+                    <h3 className="text-lg font-black text-slate-900 flex items-center gap-2">
+                      <Icon name="Award" className="w-5 h-5 text-emerald-600" />
+                      <span>Éditeur de Questions Quiz 20/20 (Supporte LaTeX $...$)</span>
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Sélectionnez une capsule pour ajouter ou supprimer ses questions d'évaluation et indices pédagogiques.
+                    </p>
+                  </div>
+                  <select
+                    value={selectedQuizCapsuleId}
+                    onChange={(e) => setSelectedQuizCapsuleId(e.target.value)}
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm font-bold bg-slate-50 max-w-md"
+                  >
+                    {db.capsules.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.title}
                       </option>
                     ))}
                   </select>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Titre de la capsule *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newCapTitle}
-                    onChange={(e) => setNewCapTitle(e.target.value)}
-                    placeholder="Ex: Capsule 1.3 : Étude de branches infinies"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
-                  />
-                </div>
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <form onSubmit={handleAddQuizQuestion} className="lg:col-span-5 space-y-3.5 bg-slate-50 p-5 rounded-2xl border border-slate-200">
+                    <h4 className="font-extrabold text-sm text-slate-900">Nouvelle question QCM</h4>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">Énoncé de la question *</label>
+                      <textarea
+                        rows={2}
+                        required
+                        value={newQText}
+                        onChange={(e) => setNewQText(e.target.value)}
+                        placeholder="Ex: Calculer $\lim_{x \to +\infty} \frac{2x^2+1}{x^2}$"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white"
+                      />
+                    </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo Google Drive *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newCapVideoId}
-                    onChange={(e) => setNewCapVideoId(e.target.value)}
-                    placeholder="https://drive.google.com/file/d/... ou ID"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Cours PDF Google Drive *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newCapPdfId}
-                    onChange={(e) => setNewCapPdfId(e.target.value)}
-                    placeholder="https://drive.google.com/file/d/... ou ID"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Lien ou ID Exercices Google Drive (Optionnel)
-                  </label>
-                  <input
-                    type="text"
-                    value={newCapExId}
-                    onChange={(e) => setNewCapExId(e.target.value)}
-                    placeholder="Lien ou ID de la fiche d'exercices"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
-                  />
-                </div>
-
-                <label className="flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={newCapFree}
-                    onChange={(e) => setNewCapFree(e.target.checked)}
-                    className="rounded text-emerald-600"
-                  />
-                  <span>Offrir cette capsule en aperçu gratuit</span>
-                </label>
-
-                <button
-                  type="submit"
-                  className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-sm"
-                >
-                  Enregistrer la capsule
-                </button>
-              </form>
-
-              <div className="lg:col-span-7 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
-                <h3 className="text-lg font-black text-slate-900">
-                  Catalogue actuel ({db.capsules.length} capsules)
-                </h3>
-                <div className="divide-y divide-slate-100 max-h-[600px] overflow-y-auto pr-1">
-                  {db.capsules.map((cap) => {
-                    const mod = db.modules.find((m) => m.id === cap.module_id);
-                    return (
-                      <div key={cap.id} className="py-3.5 flex items-center justify-between gap-3">
-                        <div>
-                          <div className="text-[11px] font-bold text-emerald-700">{mod?.title}</div>
-                          <div className="font-bold text-sm text-slate-900">{cap.title}</div>
-                          {cap.video_drive_id && (
-                            <div className="text-[11px] font-mono text-slate-400">
-                              ID Vidéo: {cap.video_drive_id.slice(0, 22)}...
-                            </div>
-                          )}
+                    <div className="space-y-2">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Choix de réponses (cochez la bonne réponse) *
+                      </label>
+                      {newQOpts.map((optVal, idx) => (
+                        <div key={idx} className="flex items-center gap-2">
+                          <input
+                            type="radio"
+                            name="correct_opt"
+                            checked={Number(newQCorrectIdx) === idx}
+                            onChange={() => setNewQCorrectIdx(idx)}
+                            className="text-emerald-600"
+                          />
+                          <input
+                            type="text"
+                            value={optVal}
+                            onChange={(e) => {
+                              const next = [...newQOpts];
+                              next[idx] = e.target.value;
+                              setNewQOpts(next);
+                            }}
+                            placeholder={`Option ${String.fromCharCode(65 + idx)}`}
+                            className="flex-1 px-3 py-1.5 rounded-xl border border-slate-300 text-xs bg-white"
+                          />
                         </div>
-                        {cap.is_free_preview && (
-                          <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold shrink-0">
-                            Aperçu gratuit
-                          </span>
-                        )}
+                      ))}
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 mb-1">
+                        Indice pédagogique (affiché si l'élève échoue)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={newQExplanation}
+                        onChange={(e) => setNewQExplanation(e.target.value)}
+                        placeholder="Ex: Factorise par $x^2$ au numérateur et au dénominateur."
+                        className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs shadow-sm"
+                    >
+                      Ajouter la question au Quiz
+                    </button>
+                  </form>
+
+                  <div className="lg:col-span-7 space-y-3">
+                    <h4 className="font-extrabold text-sm text-slate-900">
+                      Questions enregistrées ({capsuleQuestionsAdmin.length})
+                    </h4>
+                    {isLoadingAdminQuiz ? (
+                      <div className="p-8 text-center text-xs text-slate-500">Chargement des questions...</div>
+                    ) : capsuleQuestionsAdmin.length === 0 ? (
+                      <div className="p-8 text-center rounded-2xl border border-dashed border-slate-300 text-xs text-slate-500">
+                        Aucune question enregistrée pour cette capsule. Ajoutez la première à gauche !
                       </div>
-                    );
-                  })}
+                    ) : (
+                      <div className="space-y-3 max-h-[460px] overflow-y-auto pr-1">
+                        {capsuleQuestionsAdmin.map((q, idx) => (
+                          <div key={q.id} className="p-4 rounded-2xl border border-slate-200 bg-white space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="font-bold text-xs sm:text-sm text-slate-900">
+                                <span className="text-emerald-700 mr-1.5">Q{idx + 1}.</span>
+                                <MathText text={q.question_text} />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteQuizQuestion(q.id)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold shrink-0"
+                              >
+                                Supprimer
+                              </button>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {(Array.isArray(q.options) ? q.options : []).map((opt, oIdx) => (
+                                <span
+                                  key={oIdx}
+                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
+                                    Number(q.correct_option_index) === oIdx
+                                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {String.fromCharCode(65 + oIdx)}. <MathText text={opt} />
+                                </span>
+                              ))}
+                            </div>
+                            {q.explanation && (
+                              <div className="text-[11px] text-amber-800 bg-amber-50 px-2.5 py-1.5 rounded-lg">
+                                <strong>Indice :</strong> <MathText text={q.explanation} />
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
