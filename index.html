@@ -27,6 +27,21 @@
       },
     };
   </script>
+  <style>
+    @keyframes ctaAttentionPulse {
+      0%, 100% {
+        transform: scale(1);
+        box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65), 0 10px 25px -5px rgba(5, 150, 105, 0.45);
+      }
+      50% {
+        transform: scale(1.03);
+        box-shadow: 0 0 0 10px rgba(16, 185, 129, 0), 0 14px 30px -4px rgba(5, 150, 105, 0.65);
+      }
+    }
+    .animate-cta-pulse {
+      animation: ctaAttentionPulse 1.9s infinite ease-in-out;
+    }
+  </style>
   <!-- React & ReactDOM Production CDN -->
   <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
   <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
@@ -100,6 +115,54 @@
       } catch {
         return 1;
       }
+    };
+
+    // ============================================================================
+    // CACHE LOCAL DE QUESTIONS POUR RÉVISION & EXAMENS BLANCS (RESILIENCE RLS)
+    // ============================================================================
+    const LOCAL_QBANK_KEY = 'jangal20_local_qbank_v1';
+
+    const readLocalQuestionBank = () => {
+      try {
+        const raw = window.localStorage.getItem(LOCAL_QBANK_KEY);
+        return raw ? JSON.parse(raw) : {};
+      } catch {
+        return {};
+      }
+    };
+
+    const mergeQuestionsIntoLocalBank = (capsuleId, questionsList) => {
+      if (!capsuleId || !Array.isArray(questionsList) || questionsList.length === 0) return;
+      try {
+        const bank = readLocalQuestionBank();
+        const existing = Array.isArray(bank[capsuleId]) ? bank[capsuleId] : [];
+        const byId = new Map();
+        existing.forEach((q) => {
+          const qid = q.id || q.question_id;
+          if (qid) byId.set(qid, q);
+        });
+        questionsList.forEach((q) => {
+          const qid = q.id || q.question_id;
+          if (!qid) return;
+          const prev = byId.get(qid) || {};
+          byId.set(qid, {
+            id: qid,
+            capsule_id: capsuleId,
+            question_text: q.question_text ?? prev.question_text ?? '',
+            options: Array.isArray(q.options) ? q.options : prev.options || [],
+            correct_option_index:
+              q.correct_option_index !== undefined && q.correct_option_index !== null
+                ? Number(q.correct_option_index)
+                : prev.correct_option_index ?? null,
+            explanation: q.explanation ?? prev.explanation ?? null,
+            order_index: q.order_index ?? prev.order_index ?? 1,
+          });
+        });
+        bank[capsuleId] = Array.from(byId.values()).sort(
+          (a, b) => (Number(a.order_index) || 0) - (Number(b.order_index) || 0)
+        );
+        window.localStorage.setItem(LOCAL_QBANK_KEY, JSON.stringify(bank));
+      } catch {}
     };
 
     // ============================================================================
@@ -216,6 +279,9 @@
       const [selectedLevelId, setSelectedLevelId] = useState('');
       const [selectedSubjectId, setSelectedSubjectId] = useState(null);
       const [activeCapsuleId, setActiveCapsuleId] = useState(null);
+      const [initialCapsuleTab, setInitialCapsuleTab] = useState('video');
+      const [startQuizInRevision, setStartQuizInRevision] = useState(false);
+      const [activeMockExamSubjectId, setActiveMockExamSubjectId] = useState(null);
       const [openPremiumModalOnMount, setOpenPremiumModalOnMount] = useState(false);
 
       // Notification Toast moderne
@@ -471,9 +537,6 @@
       // 3. Vérification déblocage séquentiel Module & Capsule
       const isModuleUnlocked = (userId, moduleId) => {
         if (currentUser?.role === 'admin') return true;
-        // Par défaut ('flexible'), tous les modules d'une matière sont ouverts
-        // pour s'adapter à l'ordre de chaque établissement.
-        // Seul le mode 'guided' impose l'enchaînement strict des modules.
         if (!currentUser || currentUser.learning_mode !== 'guided') return true;
 
         const mod = db.modules.find((m) => m.id === moduleId);
@@ -600,6 +663,7 @@
         setIsPremiumActive(false);
         setSubscriptionExpiresAt(null);
         setActiveCapsuleId(null);
+        setActiveMockExamSubjectId(null);
         setSelectedSubjectId(null);
         setView('landing');
       };
@@ -633,6 +697,7 @@
                   if (currentUser) {
                     setView(currentUser.role === 'admin' ? 'admin_dashboard' : 'student_dashboard');
                     setActiveCapsuleId(null);
+                    setActiveMockExamSubjectId(null);
                   } else {
                     setView('landing');
                   }
@@ -713,6 +778,7 @@
                     onLogin={(c) => handleLoginByCode(c, false)}
                     onRegister={handleRegisterStudent}
                     buildClientToAdminWaLink={buildClientToAdminWaLink}
+                    notify={notify}
                     onPreviewCatalog={() => {
                       setCurrentUser(null);
                       setIsPremiumActive(false);
@@ -737,11 +803,33 @@
                     buildClientToAdminWaLink={buildClientToAdminWaLink}
                     openPremiumModalOnMount={openPremiumModalOnMount}
                     onClearOpenPremiumModal={() => setOpenPremiumModalOnMount(false)}
-                    onOpenCapsule={(capId) => {
+                    onOpenCapsule={(capId, tab = 'video', revision = false) => {
                       setActiveCapsuleId(capId);
+                      setInitialCapsuleTab(tab);
+                      setStartQuizInRevision(revision);
                       setView('capsule_player');
                     }}
+                    onStartMockExam={(subId) => {
+                      setActiveMockExamSubjectId(subId);
+                      setView('mock_exam');
+                    }}
+                    onLogin={(c) => handleLoginByCode(c, false)}
+                    onRegister={handleRegisterStudent}
                     onBackToAuth={() => setView('landing')}
+                  />
+                )}
+
+                {view === 'mock_exam' && activeMockExamSubjectId && (
+                  <MockExamSimulatorView
+                    db={db}
+                    currentUser={currentUser}
+                    subjectId={activeMockExamSubjectId}
+                    callSupabaseRpc={callSupabaseRpc}
+                    notify={notify}
+                    onBack={() => {
+                      setActiveMockExamSubjectId(null);
+                      setView('student_dashboard');
+                    }}
                   />
                 )}
 
@@ -751,6 +839,8 @@
                     currentUser={currentUser}
                     isPremiumActive={isPremiumActive}
                     capsuleId={activeCapsuleId}
+                    initialTab={initialCapsuleTab}
+                    startInRevision={startQuizInRevision}
                     callSupabaseRpc={callSupabaseRpc}
                     onOptimisticProgress={handleOptimisticProgressUpdate}
                     onSubscriptionExpired={() => {
@@ -764,9 +854,15 @@
                     notify={notify}
                     onBack={() => {
                       setActiveCapsuleId(null);
+                      setInitialCapsuleTab('video');
+                      setStartQuizInRevision(false);
                       setView('student_dashboard');
                     }}
-                    onSelectNextCapsule={(nextId) => setActiveCapsuleId(nextId)}
+                    onSelectNextCapsule={(nextId) => {
+                      setInitialCapsuleTab('video');
+                      setStartQuizInRevision(false);
+                      setActiveCapsuleId(nextId);
+                    }}
                   />
                 )}
 
@@ -808,6 +904,7 @@
       onLogin,
       onRegister,
       buildClientToAdminWaLink,
+      notify,
       onPreviewCatalog,
     }) {
       const [authTab, setAuthTab] = useState('login');
@@ -828,6 +925,20 @@
           setLevelId(db.levels[0].id);
         }
       }, [db.levels, levelId]);
+
+      const copyAccessCode = (codeStr) => {
+        try {
+          const el = document.createElement('textarea');
+          el.value = codeStr;
+          document.body.appendChild(el);
+          el.select();
+          document.execCommand('copy');
+          document.body.removeChild(el);
+          notify(`Code ${codeStr} copié !`, 'success');
+        } catch {
+          notify(`Ton code : ${codeStr}`, 'info');
+        }
+      };
 
       const submitLogin = async (e) => {
         e.preventDefault();
@@ -893,14 +1004,29 @@
               Chaque leçon se débloque uniquement lorsque tu maîtrises parfaitement la précédente.
             </p>
 
-            <div className="pt-2 flex flex-wrap items-center gap-3">
+            {/* Bouton Explorer le catalogue clignotant avec mention Commencez gratuitement */}
+            <div className="pt-2 flex flex-col items-start gap-2.5">
               <button
+                type="button"
                 onClick={onPreviewCatalog}
-                className="inline-flex items-center gap-2 px-5 py-3 rounded-2xl bg-white hover:bg-slate-100 text-slate-800 font-bold text-sm border border-slate-300 shadow-sm transition-all"
+                className="animate-cta-pulse group relative inline-flex items-center gap-3.5 px-6 py-4 rounded-2xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold text-sm sm:text-base border-2 border-amber-300/90 transition-all cursor-pointer"
               >
-                <Icon name="Eye" className="w-4 h-4 text-emerald-600" />
-                <span>Explorer le catalogue (Aperçu gratuit)</span>
+                <span className="relative flex h-3.5 w-3.5 shrink-0">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-300 opacity-90"></span>
+                  <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-amber-400"></span>
+                </span>
+                <Icon name="Eye" className="w-5 h-5 text-amber-200 shrink-0" />
+                <div className="flex flex-col text-left">
+                  <span className="leading-tight">Explorer le catalogue</span>
+                  <span className="text-[11px] sm:text-xs font-black uppercase tracking-wider text-amber-300 animate-pulse">
+                    ✨ Commencez gratuitement maintenant !
+                  </span>
+                </div>
+                <Icon name="ChevronRight" className="w-5 h-5 text-amber-200 group-hover:translate-x-1 transition-transform" />
               </button>
+              <span className="text-xs text-slate-500 font-medium pl-1">
+                Accès immédiat aux premières capsules vidéo et fiches PDF sans carte bancaire.
+              </span>
             </div>
           </div>
 
@@ -1014,16 +1140,23 @@
                       </p>
                     </div>
 
-                    <div className="p-5 rounded-2xl bg-gradient-to-br from-slate-900 to-slate-800 text-white space-y-1.5 shadow-lg">
+                    <div className="p-5 rounded-2xl bg-gradient-to-br from-slate-900 to-slate-800 text-white space-y-2.5 shadow-lg">
                       <span className="text-[11px] uppercase tracking-widest text-emerald-300 font-bold">
                         Ton code secret à 4 caractères
                       </span>
                       <div className="font-mono text-4xl sm:text-5xl font-black tracking-[0.35em] text-amber-400 py-1">
                         {regResult.access_code}
                       </div>
-                      <p className="text-[11px] text-slate-300">
-                        Note-le bien pour te connecter en 1 seconde à chaque visite.
-                      </p>
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => copyAccessCode(regResult.access_code)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-emerald-200 transition-colors"
+                        >
+                          <Icon name="Copy" className="w-3.5 h-3.5" />
+                          <span>Copier mon code</span>
+                        </button>
+                      </div>
                     </div>
 
                     <div className="space-y-3 pt-1">
@@ -1160,10 +1293,74 @@
       openPremiumModalOnMount,
       onClearOpenPremiumModal,
       onOpenCapsule,
+      onStartMockExam,
+      onLogin,
+      onRegister,
       onBackToAuth,
     }) {
       const [premiumModalCapsule, setPremiumModalCapsule] = useState(null);
+      const [guestGateStep, setGuestGateStep] = useState('ask'); // 'ask' | 'login' | 'register'
+      const [guestCode, setGuestCode] = useState('');
+      const [guestLoginError, setGuestLoginError] = useState('');
+      const [guestFirstName, setGuestFirstName] = useState('');
+      const [guestLastName, setGuestLastName] = useState('');
+      const [guestLevelId, setGuestLevelId] = useState('');
+      const [guestWhatsapp, setGuestWhatsapp] = useState('');
+      const [guestRegError, setGuestRegError] = useState('');
+      const [guestBusy, setGuestBusy] = useState(false);
+
       const [selectedPlanCode, setSelectedPlanCode] = useState('');
+      const [lessonSearch, setLessonSearch] = useState('');
+
+      const openPremiumGate = (capsuleObj) => {
+        setGuestGateStep('ask');
+        setGuestCode('');
+        setGuestLoginError('');
+        setGuestRegError('');
+        setGuestLevelId(selectedLevelId || db.levels[0]?.id || '');
+        setPremiumModalCapsule(capsuleObj);
+      };
+
+      const handleGuestQuickLogin = async (e) => {
+        e.preventDefault();
+        setGuestLoginError('');
+        setGuestBusy(true);
+        const res = await onLogin(guestCode);
+        setGuestBusy(false);
+        if (!res.success) {
+          setGuestLoginError(res.error);
+        } else {
+          setPremiumModalCapsule(null);
+        }
+      };
+
+      const handleGuestQuickRegister = async (e) => {
+        e.preventDefault();
+        setGuestRegError('');
+        const defaultPlanCode = db.subscription_plans[0]?.code || 'monthly';
+        if (!guestFirstName.trim() || !guestLastName.trim() || !guestWhatsapp.trim() || !guestLevelId) {
+          setGuestRegError('Veuillez remplir tous les champs obligatoires.');
+          return;
+        }
+        setGuestBusy(true);
+        const res = await onRegister({
+          firstName: guestFirstName,
+          lastName: guestLastName,
+          levelId: guestLevelId,
+          whatsappNumber: guestWhatsapp,
+          planCode: defaultPlanCode,
+        });
+        if (!res.success) {
+          setGuestBusy(false);
+          setGuestRegError(res.error);
+          return;
+        }
+        const loginRes = await onLogin(res.access_code);
+        setGuestBusy(false);
+        if (loginRes.success) {
+          setPremiumModalCapsule(null);
+        }
+      };
 
       const studyStreak = useMemo(
         () => (currentUser ? updateAndGetStudyStreak(currentUser.id) : 0),
@@ -1187,7 +1384,7 @@
 
       useEffect(() => {
         if (openPremiumModalOnMount) {
-          setPremiumModalCapsule({ title: 'Renouvellement de votre accès' });
+          openPremiumGate({ title: 'Renouvellement de votre accès' });
           onClearOpenPremiumModal?.();
         }
       }, [openPremiumModalOnMount, onClearOpenPremiumModal]);
@@ -1207,6 +1404,33 @@
         return subjectsForLevel[0]?.id || null;
       }, [selectedSubjectId, subjectsForLevel]);
 
+      const activeSubjectObj = useMemo(
+        () => subjectsForLevel.find((s) => s.id === activeSubjectId) || null,
+        [subjectsForLevel, activeSubjectId]
+      );
+
+      // Vérifie si l'élève connecté a terminé (validé à 20/20) au moins un module complet de la matière active
+      const hasCompletedAtLeastOneModuleInSubject = useMemo(() => {
+        if (!currentUser || !activeSubjectId) return false;
+        const subjectModules = db.modules.filter((m) => m.subject_id === activeSubjectId);
+        return subjectModules.some((mod) => {
+          const modCaps = db.capsules.filter((c) => c.module_id === mod.id);
+          return modCaps.length > 0 && modCaps.every((cap) => isCapsuleValidatedInDb(currentUser.id, cap.id));
+        });
+      }, [currentUser, activeSubjectId, db.modules, db.capsules, isCapsuleValidatedInDb]);
+
+      const bestMockExamScore = useMemo(() => {
+        if (!activeSubjectId) return null;
+        try {
+          const raw = window.localStorage.getItem(`jangal20_mock_scores_${currentUser?.id || 'guest'}`);
+          if (!raw) return null;
+          const map = JSON.parse(raw);
+          return map[activeSubjectId] ?? null;
+        } catch {
+          return null;
+        }
+      }, [activeSubjectId, currentUser]);
+
       const modulesForSubject = useMemo(
         () =>
           db.modules
@@ -1224,12 +1448,22 @@
           ? levelCapsules.filter((c) => isCapsuleValidatedInDb(currentUser.id, c.id)).length
           : 0;
 
+        const subjectModIds = modulesForSubject.map((m) => m.id);
+        const subjectCapsules = db.capsules.filter((c) => subjectModIds.includes(c.module_id));
+        const subjectCompleted = currentUser
+          ? subjectCapsules.filter((c) => isCapsuleValidatedInDb(currentUser.id, c.id)).length
+          : 0;
+
         return {
           total: levelCapsules.length,
           completed: completedCount,
           percent: levelCapsules.length > 0 ? Math.round((completedCount / levelCapsules.length) * 100) : 0,
+          subjectTotal: subjectCapsules.length,
+          subjectCompleted,
+          subjectPercent:
+            subjectCapsules.length > 0 ? Math.round((subjectCompleted / subjectCapsules.length) * 100) : 0,
         };
-      }, [db, subjectsForLevel, currentUser, isCapsuleValidatedInDb]);
+      }, [db, subjectsForLevel, modulesForSubject, currentUser, isCapsuleValidatedInDb]);
 
       const currentLevelObj = db.levels.find((l) => l.id === activeLevelId);
       const chosenPlan =
@@ -1264,7 +1498,7 @@
               </div>
               <button
                 type="button"
-                onClick={() => setPremiumModalCapsule({ title: `Programme complet ${currentLevelObj?.name || ''}` })}
+                onClick={() => openPremiumGate({ title: `Programme complet ${currentLevelObj?.name || ''}` })}
                 className="px-5 py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs sm:text-sm shadow-lg shrink-0 transition-all flex items-center justify-center gap-2"
               >
                 <Icon name="Award" className="w-4 h-4" />
@@ -1287,7 +1521,7 @@
               </div>
               <button
                 type="button"
-                onClick={() => setPremiumModalCapsule({ title: 'Renouvellement anticipé' })}
+                onClick={() => openPremiumGate({ title: 'Renouvellement anticipé' })}
                 className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs shrink-0"
               >
                 Renouveler via Wave
@@ -1295,7 +1529,7 @@
             </div>
           )}
 
-          {/* MODALE FORMULES D'ABONNEMENT */}
+          {/* MODALE CONTENU PREMIUM : VISITEUR (OUI/NON CODE) OU ÉLÈVE CONNECTÉ (ABONNEMENTS) */}
           {premiumModalCapsule && (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm">
               <div className="bg-white rounded-3xl max-w-lg w-full p-6 sm:p-8 shadow-2xl border border-slate-200 space-y-6 relative">
@@ -1307,92 +1541,247 @@
                   ✕
                 </button>
 
-                <div className="space-y-2">
-                  <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-extrabold">
-                    <Icon name="Lock" className="w-3.5 h-3.5" />
-                    <span>Contenu Réservé aux Membres Actifs</span>
-                  </div>
-                  <h3 className="text-xl sm:text-2xl font-black text-slate-900">
-                    Débloque l'intégralité du programme !
-                  </h3>
-                  <p className="text-xs sm:text-sm text-slate-600">
-                    Tu as sélectionné <strong className="text-slate-900">« {premiumModalCapsule.title} »</strong>.
-                    Choisis ta formule pour accéder à toutes les vidéos, fiches PDF et quiz 20/20.
-                  </p>
-                </div>
+                {!currentUser ? (
+                  /* PARCOURS VISITEUR NON CONNECTÉ (SANS AFFICHER LES ABONNEMENTS) */
+                  guestGateStep === 'ask' ? (
+                    <div className="space-y-6 text-center pt-2">
+                      <div className="w-14 h-14 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+                        <Icon name="Lock" className="w-7 h-7" />
+                      </div>
+                      <div className="space-y-2">
+                        <h3 className="text-xl sm:text-2xl font-black text-slate-900">
+                          As-tu un code d'accès ?
+                        </h3>
+                        <p className="text-xs sm:text-sm text-slate-600">
+                          Pour accéder à <strong className="text-slate-900">« {premiumModalCapsule.title} »</strong>, indique si tu possèdes déjà ton code personnel à 4 caractères.
+                        </p>
+                      </div>
 
-                {db.subscription_plans.length > 0 && (
-                  <div className="space-y-2.5">
-                    <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
-                      Formules d'abonnement disponibles :
-                    </label>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {db.subscription_plans.map((plan) => (
+                      <div className="grid grid-cols-2 gap-3 pt-2">
                         <button
                           type="button"
-                          key={plan.id}
-                          onClick={() => setSelectedPlanCode(plan.code)}
-                          className={`p-4 rounded-2xl border-2 text-left transition-all ${
-                            chosenPlan?.code === plan.code
-                              ? 'border-emerald-600 bg-emerald-50/80 shadow-sm'
-                              : 'border-slate-200 hover:border-slate-300'
-                          }`}
+                          onClick={() => setGuestGateStep('login')}
+                          className="py-4 px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-base shadow-lg shadow-emerald-600/20 transition-all"
                         >
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs font-extrabold text-slate-900">{plan.title}</span>
-                            {chosenPlan?.code === plan.code && (
-                              <Icon name="CheckCircle2" className="w-4 h-4 text-emerald-600" />
-                            )}
-                          </div>
-                          <div className="text-xl font-black text-emerald-700 mt-1">
-                            {Number(plan.price_fcfa).toLocaleString()} FCFA
-                          </div>
-                          <div className="text-[11px] text-slate-500 mt-0.5">
-                            {plan.duration_days
-                              ? `Valable ${plan.duration_days} jours`
-                              : 'Accès illimité toute l’année'}
-                          </div>
+                          OUI
                         </button>
-                      ))}
+                        <button
+                          type="button"
+                          onClick={() => setGuestGateStep('register')}
+                          className="py-4 px-5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-black text-base shadow-lg transition-all"
+                        >
+                          NON
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  ) : guestGateStep === 'login' ? (
+                    <form onSubmit={handleGuestQuickLogin} className="space-y-5 pt-1">
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => setGuestGateStep('ask')}
+                          className="text-xs font-extrabold text-emerald-700 hover:underline inline-flex items-center gap-1"
+                        >
+                          <Icon name="ChevronLeft" className="w-3.5 h-3.5" />
+                          <span>Retour</span>
+                        </button>
+                        <h3 className="text-xl font-black text-slate-900">Connexion avec ton code</h3>
+                        <p className="text-xs text-slate-500">
+                          Saisis ton code personnel à 4 caractères pour entrer dans ta classe.
+                        </p>
+                      </div>
 
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
-                  <div className="font-bold text-slate-800">Règlement rapide via Wave :</div>
-                  <p>
-                    Numéro Wave : <strong className="font-mono text-slate-900">{db.platform_settings.wave_receiver_number}</strong>
-                  </p>
-                </div>
+                      <input
+                        type="text"
+                        maxLength={4}
+                        required
+                        value={guestCode}
+                        onChange={(e) =>
+                          setGuestCode(e.target.value.toUpperCase().replace(/[^1-9A-HJ-KM-NP-Z]/g, ''))
+                        }
+                        placeholder="EX: K7M2"
+                        className="w-full text-center font-mono text-3xl font-black tracking-[0.4em] uppercase py-4 rounded-2xl border-2 border-slate-200 focus:border-emerald-600 outline-none bg-slate-50"
+                      />
 
-                {currentUser ? (
-                  <a
-                    href={buildClientToAdminWaLink('activation_request', {
-                      firstName: currentUser.first_name,
-                      lastName: currentUser.last_name,
-                      levelName: currentLevelObj?.name || '',
-                      whatsapp: currentUser.whatsapp_number,
-                      accessCode: currentUser.access_code,
-                      planTitle: chosenPlan?.title || 'Abonnement',
-                      amount: chosenPlan?.price_fcfa || '',
-                    })}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="w-full py-4 px-5 rounded-2xl bg-[#25D366] hover:bg-[#1ebe5d] text-white font-extrabold text-sm shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 transition-all"
-                  >
-                    <Icon name="MessageCircle" className="w-5 h-5" />
-                    <span>Activer mon code ({currentUser.access_code}) sur WhatsApp</span>
-                  </a>
+                      {guestLoginError && (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                          {guestLoginError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={guestBusy}
+                        className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold text-sm shadow-md"
+                      >
+                        {guestBusy ? 'Connexion...' : 'Se connecter'}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleGuestQuickRegister} className="space-y-4 pt-1">
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => setGuestGateStep('ask')}
+                          className="text-xs font-extrabold text-emerald-700 hover:underline inline-flex items-center gap-1"
+                        >
+                          <Icon name="ChevronLeft" className="w-3.5 h-3.5" />
+                          <span>Retour</span>
+                        </button>
+                        <h3 className="text-xl font-black text-slate-900">Inscription rapide</h3>
+                        <p className="text-xs text-slate-500">
+                          Crée ton compte gratuitement pour obtenir ton code personnel à 4 caractères.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">Prénom *</label>
+                          <input
+                            type="text"
+                            required
+                            value={guestFirstName}
+                            onChange={(e) => setGuestFirstName(e.target.value)}
+                            placeholder="Ex: Awa"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">Nom *</label>
+                          <input
+                            type="text"
+                            required
+                            value={guestLastName}
+                            onChange={(e) => setGuestLastName(e.target.value)}
+                            placeholder="Ex: Fall"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">Classe / Niveau *</label>
+                          <select
+                            value={guestLevelId}
+                            onChange={(e) => setGuestLevelId(e.target.value)}
+                            required
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white"
+                          >
+                            {db.levels.map((lvl) => (
+                              <option key={lvl.id} value={lvl.id}>
+                                {lvl.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">Numéro WhatsApp *</label>
+                          <input
+                            type="tel"
+                            required
+                            value={guestWhatsapp}
+                            onChange={(e) => setGuestWhatsapp(e.target.value)}
+                            placeholder="Ex: 77 123 45 67"
+                            className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm"
+                          />
+                        </div>
+                      </div>
+
+                      {guestRegError && (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold">
+                          {guestRegError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={guestBusy}
+                        className="w-full py-3.5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold text-sm shadow-md"
+                      >
+                        {guestBusy ? 'Création du compte...' : "Créer mon code d'accès"}
+                      </button>
+                    </form>
+                  )
                 ) : (
-                  <button
-                    onClick={() => {
-                      setPremiumModalCapsule(null);
-                      onBackToAuth();
-                    }}
-                    className="w-full py-4 px-5 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md transition-all"
-                  >
-                    Créer mon code gratuit en 10 secondes d'abord
-                  </button>
+                  /* PARCOURS ÉLÈVE CONNECTÉ (NON ACTIF OU EXPIRÉ) : AFFICHAGE DES ABONNEMENTS */
+                  <>
+                    <div className="space-y-2">
+                      <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-extrabold">
+                        <Icon name="Lock" className="w-3.5 h-3.5" />
+                        <span>Contenu Réservé aux Membres Actifs</span>
+                      </div>
+                      <h3 className="text-xl sm:text-2xl font-black text-slate-900">
+                        Débloque l'intégralité du programme !
+                      </h3>
+                      <p className="text-xs sm:text-sm text-slate-600">
+                        Tu as sélectionné <strong className="text-slate-900">« {premiumModalCapsule.title} »</strong>.
+                        Choisis ta formule pour accéder à toutes les vidéos, fiches PDF et quiz 20/20.
+                      </p>
+                    </div>
+
+                    {db.subscription_plans.length > 0 && (
+                      <div className="space-y-2.5">
+                        <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider">
+                          Formules d'abonnement disponibles :
+                        </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {db.subscription_plans.map((plan) => (
+                            <button
+                              type="button"
+                              key={plan.id}
+                              onClick={() => setSelectedPlanCode(plan.code)}
+                              className={`p-4 rounded-2xl border-2 text-left transition-all ${
+                                chosenPlan?.code === plan.code
+                                  ? 'border-emerald-600 bg-emerald-50/80 shadow-sm'
+                                  : 'border-slate-200 hover:border-slate-300'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-extrabold text-slate-900">{plan.title}</span>
+                                {chosenPlan?.code === plan.code && (
+                                  <Icon name="CheckCircle2" className="w-4 h-4 text-emerald-600" />
+                                )}
+                              </div>
+                              <div className="text-xl font-black text-emerald-700 mt-1">
+                                {Number(plan.price_fcfa).toLocaleString()} FCFA
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {plan.duration_days
+                                  ? `Valable ${plan.duration_days} jours`
+                                  : 'Accès illimité toute l’année'}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-600 space-y-1">
+                      <div className="font-bold text-slate-800">Règlement rapide via Wave :</div>
+                      <p>
+                        Numéro Wave : <strong className="font-mono text-slate-900">{db.platform_settings.wave_receiver_number}</strong>
+                      </p>
+                    </div>
+
+                    <a
+                      href={buildClientToAdminWaLink('activation_request', {
+                        firstName: currentUser.first_name,
+                        lastName: currentUser.last_name,
+                        levelName: currentLevelObj?.name || '',
+                        whatsapp: currentUser.whatsapp_number,
+                        accessCode: currentUser.access_code,
+                        planTitle: chosenPlan?.title || 'Abonnement',
+                        amount: chosenPlan?.price_fcfa || '',
+                      })}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full py-4 px-5 rounded-2xl bg-[#25D366] hover:bg-[#1ebe5d] text-white font-extrabold text-sm shadow-lg shadow-emerald-500/20 flex items-center justify-center gap-2 transition-all"
+                    >
+                      <Icon name="MessageCircle" className="w-5 h-5" />
+                      <span>Activer mon code ({currentUser.access_code}) sur WhatsApp</span>
+                    </a>
+                  </>
                 )}
               </div>
             </div>
@@ -1449,39 +1838,116 @@
               )}
             </div>
 
-            <div className="lg:w-72 p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 space-y-2">
-              <div className="flex items-center justify-between text-xs font-bold">
-                <span className="text-emerald-900">Capsules validées à 20/20</span>
-                <span className="text-emerald-700 font-black">
-                  {progressStats.completed} / {progressStats.total} ({progressStats.percent}%)
-                </span>
+            <div className="lg:w-80 p-4 rounded-2xl bg-emerald-50/70 border border-emerald-200/80 space-y-2.5">
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-xs font-bold">
+                  <span className="text-emerald-900">Progression globale ({currentLevelObj?.name})</span>
+                  <span className="text-emerald-700 font-black">
+                    {progressStats.completed}/{progressStats.total} ({progressStats.percent}%)
+                  </span>
+                </div>
+                <div className="w-full h-2 bg-emerald-200/70 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 rounded-full transition-all duration-500"
+                    style={{ width: `${progressStats.percent}%` }}
+                  />
+                </div>
               </div>
-              <div className="w-full h-2.5 bg-emerald-200/70 rounded-full overflow-hidden">
-                <div
-                  className="h-full bg-emerald-600 rounded-full transition-all duration-500"
-                  style={{ width: `${progressStats.percent}%` }}
-                />
-              </div>
+
+              {activeSubjectObj && (
+                <div className="space-y-1 pt-1 border-t border-emerald-200/60">
+                  <div className="flex items-center justify-between text-[11px] font-bold">
+                    <span className="text-slate-700">{activeSubjectObj.name}</span>
+                    <span className="text-teal-700 font-extrabold">
+                      {progressStats.subjectCompleted}/{progressStats.subjectTotal} ({progressStats.subjectPercent}%)
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 bg-teal-200/60 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-teal-600 rounded-full transition-all duration-500"
+                      style={{ width: `${progressStats.subjectPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
-          {/* Onglets Matières */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {subjectsForLevel.map((sub) => (
-              <button
-                key={sub.id}
-                onClick={() => setSelectedSubjectId(sub.id)}
-                className={`px-5 py-3 rounded-2xl text-sm font-extrabold whitespace-nowrap transition-all flex items-center gap-2 ${
-                  activeSubjectId === sub.id
-                    ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
-                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                <Icon name="BookOpen" className="w-4 h-4" />
-                <span>{sub.name}</span>
-              </button>
-            ))}
+          {/* Onglets Matières & Recherche rapide */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2 overflow-x-auto pb-1">
+              {subjectsForLevel.map((sub) => (
+                <button
+                  key={sub.id}
+                  onClick={() => {
+                    setSelectedSubjectId(sub.id);
+                    setLessonSearch('');
+                  }}
+                  className={`px-5 py-3 rounded-2xl text-sm font-extrabold whitespace-nowrap transition-all flex items-center gap-2 ${
+                    activeSubjectId === sub.id
+                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
+                      : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <Icon name="BookOpen" className="w-4 h-4" />
+                  <span>{sub.name}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="relative sm:w-64 shrink-0">
+              <input
+                type="text"
+                value={lessonSearch}
+                onChange={(e) => setLessonSearch(e.target.value)}
+                placeholder="Rechercher une leçon..."
+                className="w-full pl-9 pr-3.5 py-2.5 rounded-2xl bg-white border border-slate-200 text-xs font-medium outline-none focus:border-emerald-600"
+              />
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">
+                <Icon name="Search" className="w-4 h-4" />
+              </span>
+            </div>
           </div>
+
+          {/* Carte Examen Blanc Chronométré (Uniquement élève connecté ayant terminé au moins 1 module) */}
+          {activeSubjectObj && currentUser && hasCompletedAtLeastOneModuleInSubject && (
+            <div className="p-5 sm:p-6 rounded-3xl bg-gradient-to-r from-indigo-950 via-slate-900 to-slate-900 text-white border border-indigo-500/30 shadow-md flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-400/30 text-[11px] font-extrabold uppercase tracking-wider">
+                    <Icon name="Award" className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Simulation Officielle BFEM & BAC</span>
+                  </span>
+                  {bestMockExamScore !== null && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[11px] font-extrabold">
+                      Meilleure note : {bestMockExamScore}/20
+                    </span>
+                  )}
+                </div>
+                <h3 className="text-lg sm:text-xl font-black">
+                  Examen Blanc — {activeSubjectObj.name} ({currentLevelObj?.name})
+                </h3>
+                <p className="text-xs sm:text-sm text-slate-300">
+                  Épreuve chronométrée mélangeant les questions de tous les chapitres de {activeSubjectObj.name}, avec note sur 20, mention officielle et correction complète.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isPremiumActive) {
+                    openPremiumGate({ title: `Examen Blanc ${activeSubjectObj.name}` });
+                    return;
+                  }
+                  onStartMockExam(activeSubjectObj.id);
+                }}
+                className="px-5 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs sm:text-sm shadow-lg shrink-0 inline-flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <Icon name="Play" className="w-4 h-4" />
+                <span>{isPremiumActive ? "Lancer l'Examen Blanc" : "Débloquer l'Examen Blanc"}</span>
+              </button>
+            </div>
+          )}
 
           {/* Liste des Modules & Capsules */}
           {modulesForSubject.length === 0 ? (
@@ -1492,9 +1958,17 @@
             <div className="space-y-6">
               {modulesForSubject.map((mod) => {
                 const modUnlocked = currentUser ? isModuleUnlocked(currentUser.id, mod.id) : true;
-                const capsulesInMod = db.capsules
+                const allCapsInMod = db.capsules
                   .filter((c) => c.module_id === mod.id)
                   .sort((a, b) => a.order_index - b.order_index);
+
+                const capsulesInMod = lessonSearch.trim()
+                  ? allCapsInMod.filter((c) =>
+                      `${c.title} ${mod.title}`.toLowerCase().includes(lessonSearch.toLowerCase())
+                    )
+                  : allCapsInMod;
+
+                if (lessonSearch.trim() && capsulesInMod.length === 0) return null;
 
                 return (
                   <div
@@ -1599,19 +2073,40 @@
                               </div>
                             </div>
 
-                            <div className="flex items-center justify-end">
+                            <div className="flex items-center justify-end gap-2 flex-wrap">
                               {canOpen ? (
-                                <button
-                                  onClick={() => onOpenCapsule(cap.id)}
-                                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm shadow-sm flex items-center gap-1.5 transition-all"
-                                >
-                                  <span>{isValidated20 ? 'Revoir la capsule' : 'Étudier & Quiz'}</span>
-                                  <Icon name="ChevronRight" className="w-4 h-4" />
-                                </button>
+                                isValidated20 ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenCapsule(cap.id, 'video', false)}
+                                      className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs sm:text-sm flex items-center gap-1.5 transition-all"
+                                    >
+                                      <Icon name="Play" className="w-3.5 h-3.5 text-emerald-700" />
+                                      <span>Revoir le cours</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenCapsule(cap.id, 'quiz', true)}
+                                      className="px-3.5 py-2.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 font-extrabold text-xs sm:text-sm flex items-center gap-1.5 transition-all"
+                                    >
+                                      <Icon name="RotateCcw" className="w-3.5 h-3.5" />
+                                      <span>Réviser le Quiz</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    onClick={() => onOpenCapsule(cap.id, 'video', false)}
+                                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm shadow-sm flex items-center gap-1.5 transition-all"
+                                  >
+                                    <span>Étudier & Quiz</span>
+                                    <Icon name="ChevronRight" className="w-4 h-4" />
+                                  </button>
+                                )
                               ) : !hasAccessToContent ? (
                                 <button
                                   type="button"
-                                  onClick={() => setPremiumModalCapsule(cap)}
+                                  onClick={() => openPremiumGate(cap)}
                                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-bold transition-colors cursor-pointer"
                                 >
                                   <Icon name="Lock" className="w-3.5 h-3.5" />
@@ -1638,13 +2133,553 @@
     }
 
     // ============================================================================
-    // VUE 3 : LECTEUR DE CAPSULE GOOGLE DRIVE + QUIZ INTERACTIF STRICT À 20/20
+    // VUE 2B : SIMULATEUR D'EXAMEN BLANC CHRONOMÉTRÉ (BFEM & BAC)
+    // ============================================================================
+    function MockExamSimulatorView({
+      db,
+      currentUser,
+      subjectId,
+      callSupabaseRpc,
+      notify,
+      onBack,
+    }) {
+      const subject = db.subjects.find((s) => s.id === subjectId);
+      const level = db.levels.find((l) => l.id === subject?.level_id);
+
+      const [stage, setStage] = useState('setup'); // 'setup' | 'running' | 'result'
+      const [allSubjectQuestions, setAllSubjectQuestions] = useState([]);
+      const [isLoadingBank, setIsLoadingBank] = useState(true);
+
+      const [questionCount, setQuestionCount] = useState(10);
+      const [durationMinutes, setDurationMinutes] = useState(20);
+
+      const [examQuestions, setExamQuestions] = useState([]);
+      const [currentIndex, setCurrentIndex] = useState(0);
+      const [answers, setAnswers] = useState({});
+      const [secondsLeft, setSecondsLeft] = useState(1200);
+      const [examSummary, setExamSummary] = useState(null);
+
+      // Charger toutes les questions des capsules de cette matière (RPC sécurisée + REST + Cache local)
+      useEffect(() => {
+        const loadSubjectQuestions = async () => {
+          setIsLoadingBank(true);
+          try {
+            const subjectModules = db.modules.filter((m) => m.subject_id === subjectId);
+            const moduleMap = new Map(subjectModules.map((m) => [m.id, m.title]));
+            const subjectCapsules = db.capsules.filter((c) => moduleMap.has(c.module_id));
+            const capsuleMap = new Map(
+              subjectCapsules.map((c) => [
+                c.id,
+                { title: c.title, moduleTitle: moduleMap.get(c.module_id) || '' },
+              ])
+            );
+
+            if (subjectCapsules.length === 0) {
+              setAllSubjectQuestions([]);
+              setIsLoadingBank(false);
+              return;
+            }
+
+            let rawQuestions = [];
+
+            // 1. Appel en priorité à la fonction RPC SECURITY DEFINER get_subject_mock_exam_questions
+            if (currentUser && callSupabaseRpc) {
+              try {
+                const rpcRes = await callSupabaseRpc('get_subject_mock_exam_questions', {
+                  p_user_id: currentUser.id,
+                  p_subject_id: subjectId,
+                });
+                if (rpcRes && rpcRes.success && Array.isArray(rpcRes.questions)) {
+                  rawQuestions = rpcRes.questions;
+                }
+              } catch {}
+            }
+
+            // 2. Repli sur la table REST si la RPC n'est pas encore déployée
+            if (rawQuestions.length === 0) {
+              const capIdsParam = subjectCapsules.map((c) => c.id).join(',');
+              const res = await fetch(
+                `${SUPABASE_URL}/rest/v1/quiz_questions?select=id,capsule_id,question_text,options,correct_option_index,explanation&capsule_id=in.(${capIdsParam})`,
+                {
+                  headers: {
+                    apikey: SUPABASE_ANON_KEY,
+                    Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+                  },
+                }
+              );
+              const restRows = res.ok ? await res.json() : [];
+              if (Array.isArray(restRows)) rawQuestions = restRows;
+            }
+
+            // 3. Repli ultime sur le cache local
+            if (rawQuestions.length === 0) {
+              const localBank = readLocalQuestionBank();
+              subjectCapsules.forEach((cap) => {
+                if (Array.isArray(localBank[cap.id])) {
+                  rawQuestions.push(...localBank[cap.id]);
+                }
+              });
+            }
+
+            const enriched = rawQuestions
+              .filter(
+                (q) =>
+                  q.correct_option_index !== undefined &&
+                  q.correct_option_index !== null &&
+                  Array.isArray(q.options) &&
+                  q.options.length > 0
+              )
+              .map((q) => ({
+                ...q,
+                capsuleTitle: capsuleMap.get(q.capsule_id)?.title || 'Chapitre',
+                moduleTitle: capsuleMap.get(q.capsule_id)?.moduleTitle || '',
+              }));
+
+            setAllSubjectQuestions(enriched);
+            setQuestionCount(Math.min(10, Math.max(1, enriched.length)));
+          } catch {
+            setAllSubjectQuestions([]);
+          } finally {
+            setIsLoadingBank(false);
+          }
+        };
+
+        loadSubjectQuestions();
+      }, [subjectId, db.modules, db.capsules, currentUser, callSupabaseRpc]);
+
+      const finishExam = useCallback(
+        (isTimeUp = false) => {
+          let correct = 0;
+          const details = examQuestions.map((q, idx) => {
+            const chosen = answers[q.id];
+            const isCorrect = chosen !== undefined && Number(chosen) === Number(q.correct_option_index);
+            if (isCorrect) correct += 1;
+            return {
+              ...q,
+              index: idx,
+              chosen,
+              isCorrect,
+            };
+          });
+
+          const total = examQuestions.length;
+          const score20 = total > 0 ? Math.round((correct / total) * 20 * 10) / 10 : 0;
+
+          let mention = 'À renforcer';
+          let mentionColor = 'text-rose-700 bg-rose-100 border-rose-200';
+          if (score20 >= 16) {
+            mention = 'Mention Très Bien';
+            mentionColor = 'text-emerald-800 bg-emerald-100 border-emerald-300';
+          } else if (score20 >= 14) {
+            mention = 'Mention Bien';
+            mentionColor = 'text-teal-800 bg-teal-100 border-teal-300';
+          } else if (score20 >= 12) {
+            mention = 'Mention Assez Bien';
+            mentionColor = 'text-sky-800 bg-sky-100 border-sky-300';
+          } else if (score20 >= 10) {
+            mention = 'Passable (Admis)';
+            mentionColor = 'text-amber-800 bg-amber-100 border-amber-300';
+          }
+
+          try {
+            const storageKey = `jangal20_mock_scores_${currentUser?.id || 'guest'}`;
+            const prevMap = JSON.parse(window.localStorage.getItem(storageKey) || '{}');
+            const prevBest = prevMap[subjectId];
+            if (prevBest === undefined || score20 > prevBest) {
+              prevMap[subjectId] = score20;
+              window.localStorage.setItem(storageKey, JSON.stringify(prevMap));
+            }
+          } catch {}
+
+          setExamSummary({
+            correct,
+            total,
+            score20,
+            mention,
+            mentionColor,
+            details,
+            isTimeUp,
+          });
+          setStage('result');
+          if (isTimeUp) {
+            notify("Temps écoulé ! Votre copie d'examen blanc a été remise automatiquement.", 'info');
+          }
+        },
+        [examQuestions, answers, currentUser, subjectId, notify]
+      );
+
+      // Chronomètre de l'examen blanc
+      useEffect(() => {
+        if (stage !== 'running') return;
+        const interval = setInterval(() => {
+          setSecondsLeft((prev) => {
+            if (prev <= 1) {
+              clearInterval(interval);
+              finishExam(true);
+              return 0;
+            }
+            return prev - 1;
+          });
+        }, 1000);
+        return () => clearInterval(interval);
+      }, [stage, finishExam]);
+
+      const startExam = () => {
+        if (allSubjectQuestions.length === 0) return;
+        const shuffled = [...allSubjectQuestions].sort(() => Math.random() - 0.5);
+        const picked = shuffled.slice(0, Math.min(questionCount, shuffled.length));
+        setExamQuestions(picked);
+        setAnswers({});
+        setCurrentIndex(0);
+        setSecondsLeft(durationMinutes * 60);
+        setExamSummary(null);
+        setStage('running');
+      };
+
+      const formatTime = (secs) => {
+        const m = Math.floor(secs / 60);
+        const s = secs % 60;
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      };
+
+      const activeQ = examQuestions[currentIndex];
+      const answeredCount = Object.keys(answers).length;
+
+      return (
+        <div className="space-y-6">
+          {/* En-tête */}
+          <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <button
+                type="button"
+                onClick={onBack}
+                className="inline-flex items-center gap-1.5 text-xs font-extrabold text-emerald-700 hover:text-emerald-800"
+              >
+                <Icon name="ChevronLeft" className="w-4 h-4" />
+                <span>Retour aux chapitres ({subject?.name})</span>
+              </button>
+              <h1 className="text-xl sm:text-2xl font-black text-slate-900">
+                Examen Blanc — {subject?.name} ({level?.name})
+              </h1>
+            </div>
+
+            {stage === 'running' && (
+              <div className="flex items-center gap-3">
+                <div
+                  className={`px-4 py-2.5 rounded-2xl font-mono font-black text-lg flex items-center gap-2 border ${
+                    secondsLeft <= 60
+                      ? 'bg-rose-50 text-rose-700 border-rose-300 animate-pulse'
+                      : 'bg-slate-900 text-amber-400 border-slate-800'
+                  }`}
+                >
+                  <Icon name="Clock" className="w-5 h-5" />
+                  <span>{formatTime(secondsLeft)}</span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {isLoadingBank ? (
+            <div className="bg-white p-16 rounded-3xl border border-slate-200 text-center text-sm font-bold text-slate-500">
+              Préparation de la banque d'épreuves...
+            </div>
+          ) : stage === 'setup' ? (
+            <div className="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm max-w-2xl mx-auto space-y-6">
+              <div className="space-y-2 text-center">
+                <div className="w-14 h-14 rounded-2xl bg-indigo-100 text-indigo-700 flex items-center justify-center mx-auto">
+                  <Icon name="Award" className="w-8 h-8" />
+                </div>
+                <h2 className="text-2xl font-black text-slate-900">Conditions d'Examen Officiel</h2>
+                <p className="text-xs sm:text-sm text-slate-600">
+                  Banque disponible pour <strong>{subject?.name}</strong> :{' '}
+                  <strong className="text-emerald-700">{allSubjectQuestions.length} question(s)</strong> réparties sur tous les chapitres.
+                </p>
+              </div>
+
+              {allSubjectQuestions.length === 0 ? (
+                <div className="p-6 rounded-2xl bg-amber-50 border border-amber-200 text-center text-xs sm:text-sm text-amber-900 font-semibold">
+                  Aucune question d'évaluation n'est encore enregistrée pour cette matière. Reviens bientôt !
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+                      <label className="block text-xs font-extrabold text-slate-700 uppercase">
+                        Nombre de questions
+                      </label>
+                      <select
+                        value={questionCount}
+                        onChange={(e) => setQuestionCount(Number(e.target.value))}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white font-bold text-sm"
+                      >
+                        {[5, 10, 15, 20]
+                          .filter((n) => n <= allSubjectQuestions.length || n === 5)
+                          .map((n) => (
+                            <option key={n} value={Math.min(n, allSubjectQuestions.length)}>
+                              {Math.min(n, allSubjectQuestions.length)} questions
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+                      <label className="block text-xs font-extrabold text-slate-700 uppercase">
+                        Durée de l'épreuve
+                      </label>
+                      <select
+                        value={durationMinutes}
+                        onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white font-bold text-sm"
+                      >
+                        <option value={10}>10 minutes (Express)</option>
+                        <option value={20}>20 minutes (Standard)</option>
+                        <option value={30}>30 minutes (Approfondi)</option>
+                        <option value={45}>45 minutes (Examen complet)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={startExam}
+                    className="w-full py-4 rounded-2xl bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-700 hover:to-emerald-700 text-white font-black text-base shadow-lg flex items-center justify-center gap-2 transition-all"
+                  >
+                    <Icon name="Play" className="w-5 h-5" />
+                    <span>Démarrer le chronomètre et composer</span>
+                  </button>
+                </>
+              )}
+            </div>
+          ) : stage === 'running' && activeQ ? (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Carte Question Active */}
+              <div className="lg:col-span-8 bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm space-y-6">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                  <span className="px-3 py-1 rounded-full bg-indigo-50 text-indigo-800 text-xs font-extrabold">
+                    Question {currentIndex + 1} / {examQuestions.length}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500">
+                    Chapitre : {activeQ.capsuleTitle}
+                  </span>
+                </div>
+
+                <div className="text-base sm:text-lg font-extrabold text-slate-900 leading-relaxed">
+                  <MathText text={activeQ.question_text} />
+                </div>
+
+                <div className="space-y-3">
+                  {(Array.isArray(activeQ.options) ? activeQ.options : []).map((opt, optIdx) => {
+                    const isSelected = answers[activeQ.id] === optIdx;
+                    return (
+                      <button
+                        type="button"
+                        key={optIdx}
+                        onClick={() =>
+                          setAnswers((prev) => ({
+                            ...prev,
+                            [activeQ.id]: optIdx,
+                          }))
+                        }
+                        className={`w-full p-4 rounded-2xl border-2 text-left text-xs sm:text-sm font-semibold transition-all flex items-center gap-3.5 ${
+                          isSelected
+                            ? 'border-indigo-600 bg-indigo-50 text-indigo-950 shadow-sm'
+                            : 'border-slate-200 bg-white hover:border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
+                            isSelected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {String.fromCharCode(65 + optIdx)}
+                        </span>
+                        <MathText text={opt} />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center justify-between pt-4 border-t border-slate-100">
+                  <button
+                    type="button"
+                    disabled={currentIndex === 0}
+                    onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+                    className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-800 font-bold text-xs sm:text-sm"
+                  >
+                    ← Précédente
+                  </button>
+
+                  {currentIndex < examQuestions.length - 1 ? (
+                    <button
+                      type="button"
+                      onClick={() => setCurrentIndex((i) => Math.min(examQuestions.length - 1, i + 1))}
+                      className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm"
+                    >
+                      Suivante →
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => finishExam(false)}
+                      className="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm shadow-md"
+                    >
+                      Rendre ma copie ({answeredCount}/{examQuestions.length})
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Feuille de navigation rapide */}
+              <div className="lg:col-span-4 bg-white p-5 rounded-3xl border border-slate-200 shadow-sm space-y-4 h-fit">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-600">
+                    Feuille de composition
+                  </h3>
+                  <span className="text-xs font-bold text-emerald-700">
+                    {answeredCount}/{examQuestions.length} répondu(s)
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-5 gap-2">
+                  {examQuestions.map((q, idx) => {
+                    const isAnswered = answers[q.id] !== undefined;
+                    const isCurrent = idx === currentIndex;
+                    return (
+                      <button
+                        type="button"
+                        key={q.id}
+                        onClick={() => setCurrentIndex(idx)}
+                        className={`h-10 rounded-xl font-black text-xs transition-all ${
+                          isCurrent
+                            ? 'ring-2 ring-indigo-600 bg-indigo-600 text-white'
+                            : isAnswered
+                            ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                        }`}
+                      >
+                        {idx + 1}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => finishExam(false)}
+                  className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm shadow-sm"
+                >
+                  Terminer et corriger l'examen
+                </button>
+              </div>
+            </div>
+          ) : examSummary ? (
+            <div className="space-y-6">
+              {/* Relevé de notes */}
+              <div className="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-sm text-center space-y-4">
+                <span className={`inline-block px-4 py-1.5 rounded-full border text-xs font-black uppercase ${examSummary.mentionColor}`}>
+                  {examSummary.mention}
+                </span>
+                <div className="text-4xl sm:text-6xl font-black text-slate-900">
+                  {examSummary.score20} <span className="text-2xl text-slate-400">/ 20</span>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-600">
+                  Tu as trouvé <strong>{examSummary.correct}</strong> bonne(s) réponse(s) sur{' '}
+                  <strong>{examSummary.total}</strong> questions.
+                </p>
+
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setStage('setup')}
+                    className="px-5 py-3 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs sm:text-sm shadow-sm inline-flex items-center gap-2"
+                  >
+                    <Icon name="RotateCcw" className="w-4 h-4" />
+                    <span>Nouvel Examen Blanc</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onBack}
+                    className="px-5 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs sm:text-sm"
+                  >
+                    Retour au programme
+                  </button>
+                </div>
+              </div>
+
+              {/* Corrigé détaillé */}
+              <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                <h3 className="text-lg font-black text-slate-900">Corrigé détaillé de l'épreuve</h3>
+                <div className="space-y-4">
+                  {examSummary.details.map((item) => (
+                    <div
+                      key={item.id}
+                      className={`p-4 sm:p-5 rounded-2xl border space-y-2 ${
+                        item.isCorrect ? 'bg-emerald-50/50 border-emerald-200' : 'bg-rose-50/50 border-rose-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-extrabold text-slate-500">
+                          Question {item.index + 1} • {item.capsuleTitle}
+                        </span>
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold ${
+                            item.isCorrect ? 'bg-emerald-600 text-white' : 'bg-rose-600 text-white'
+                          }`}
+                        >
+                          {item.isCorrect ? 'Juste (+)' : 'Faux (0)'}
+                        </span>
+                      </div>
+
+                      <div className="font-bold text-sm text-slate-900">
+                        <MathText text={item.question_text} />
+                      </div>
+
+                      <div className="text-xs space-y-1 pt-1">
+                        <div>
+                          <span className="font-bold text-slate-600">Ta réponse : </span>
+                          <span className={item.isCorrect ? 'text-emerald-700 font-bold' : 'text-rose-700 font-bold'}>
+                            {item.chosen !== undefined
+                              ? `${String.fromCharCode(65 + item.chosen)}. ${item.options[item.chosen]}`
+                              : 'Aucune réponse'}
+                          </span>
+                        </div>
+                        {!item.isCorrect && (
+                          <div>
+                            <span className="font-bold text-slate-600">Bonne réponse : </span>
+                            <span className="text-emerald-800 font-extrabold">
+                              {String.fromCharCode(65 + Number(item.correct_option_index))}.{' '}
+                              <MathText text={item.options[Number(item.correct_option_index)]} />
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {item.explanation && (
+                        <div className="mt-2 p-3 rounded-xl bg-white border border-slate-200 text-xs text-slate-700">
+                          <strong className="text-amber-700">Explication : </strong>
+                          <MathText text={item.explanation} />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      );
+    }
+
+    // ============================================================================
+    // VUE 3 : LECTEUR DE CAPSULE GOOGLE DRIVE + QUIZ 20/20 & MODE RÉVISION LIBRE
     // ============================================================================
     function CapsulePlayerView({
       db,
       currentUser,
       isPremiumActive,
       capsuleId,
+      initialTab = 'video',
+      startInRevision = false,
       callSupabaseRpc,
       onOptimisticProgress,
       onSubscriptionExpired,
@@ -1652,13 +2687,20 @@
       onBack,
       onSelectNextCapsule,
     }) {
-      const [resourceTab, setResourceTab] = useState('video');
+      const [resourceTab, setResourceTab] = useState(initialTab);
       const [selectedAnswers, setSelectedAnswers] = useState({});
       const [lastQuizFeedback, setLastQuizFeedback] = useState(null);
       const [driveContent, setDriveContent] = useState(null);
       const [quizQuestions, setQuizQuestions] = useState([]);
       const [isLoadingCapsule, setIsLoadingCapsule] = useState(true);
       const [isSubmittingQuiz, setIsSubmittingQuiz] = useState(false);
+
+      // États dédiés au Mode Révision / Entraînement libre (après validation 20/20)
+      const [isRevisionMode, setIsRevisionMode] = useState(startInRevision);
+      const [revisionQuestions, setRevisionQuestions] = useState([]);
+      const [isLoadingRevision, setIsLoadingRevision] = useState(false);
+      const [revisionAnswers, setRevisionAnswers] = useState({});
+      const [revisionResult, setRevisionResult] = useState(null);
 
       const capsule = db.capsules.find((c) => c.id === capsuleId);
       const moduleObj = db.modules.find((m) => m.id === capsule?.module_id);
@@ -1678,6 +2720,75 @@
           (p) => p.user_id === currentUser.id && p.capsule_id === capsuleId
         );
       }, [db.student_capsule_progress, currentUser, capsuleId]);
+
+      const isAlreadyValidated = useMemo(() => {
+        return Boolean(
+          currentProgress &&
+            (Boolean(currentProgress.is_completed) || Number(currentProgress.score_out_of_20) >= 20)
+        );
+      }, [currentProgress]);
+
+      // Charger toutes les questions d'une capsule pour le mode révision (RPC sécurisée + REST + Cache local)
+      const startRevisionQuiz = useCallback(async () => {
+        if (!capsuleId) return;
+        setIsRevisionMode(true);
+        setRevisionAnswers({});
+        setRevisionResult(null);
+        setIsLoadingRevision(true);
+        try {
+          let loadedQuestions = [];
+
+          // 1. Appel en priorité à la fonction RPC SECURITY DEFINER get_capsule_revision_quiz
+          if (currentUser && callSupabaseRpc) {
+            try {
+              const rpcRes = await callSupabaseRpc('get_capsule_revision_quiz', {
+                p_user_id: currentUser.id,
+                p_capsule_id: capsuleId,
+              });
+              if (rpcRes && rpcRes.success && Array.isArray(rpcRes.questions)) {
+                loadedQuestions = rpcRes.questions;
+              }
+            } catch {}
+          }
+
+          // 2. Repli sur l'API REST si la RPC n'est pas encore créée
+          if (loadedQuestions.length === 0) {
+            const res = await fetch(
+              `${SUPABASE_URL}/rest/v1/quiz_questions?select=id,question_text,options,correct_option_index,explanation,order_index&capsule_id=eq.${capsuleId}&order=order_index.asc`,
+              {
+                headers: {
+                  apikey: SUPABASE_ANON_KEY,
+                  Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+                },
+              }
+            );
+            const restRows = res.ok ? await res.json() : [];
+            if (Array.isArray(restRows) && restRows.length > 0) {
+              loadedQuestions = restRows;
+            }
+          }
+
+          // 3. Repli sur le cache local
+          if (loadedQuestions.length === 0) {
+            const localBank = readLocalQuestionBank();
+            if (Array.isArray(localBank[capsuleId]) && localBank[capsuleId].length > 0) {
+              loadedQuestions = localBank[capsuleId];
+            }
+          }
+
+          if (loadedQuestions.length > 0) {
+            mergeQuestionsIntoLocalBank(capsuleId, loadedQuestions);
+            setRevisionQuestions(loadedQuestions);
+          } else {
+            setRevisionQuestions([]);
+          }
+        } catch {
+          const localBank = readLocalQuestionBank();
+          setRevisionQuestions(Array.isArray(localBank[capsuleId]) ? localBank[capsuleId] : []);
+        } finally {
+          setIsLoadingRevision(false);
+        }
+      }, [capsuleId, currentUser, callSupabaseRpc]);
 
       const loadCapsuleData = async () => {
         if (!capsuleId) return;
@@ -1705,6 +2816,7 @@
             }
             if (quizRes && quizRes.success && Array.isArray(quizRes.questions)) {
               setQuizQuestions(quizRes.questions);
+              mergeQuestionsIntoLocalBank(capsuleId, quizRes.questions);
             }
           } else {
             const res = await fetch(
@@ -1729,10 +2841,18 @@
       };
 
       useEffect(() => {
+        setResourceTab(initialTab);
         setLastQuizFeedback(null);
         setSelectedAnswers({});
+        setRevisionResult(null);
+        setRevisionAnswers({});
         loadCapsuleData();
-      }, [capsuleId, currentUser]);
+        if (startInRevision) {
+          startRevisionQuiz();
+        } else {
+          setIsRevisionMode(false);
+        }
+      }, [capsuleId, currentUser, initialTab, startInRevision]);
 
       if (!capsule) return null;
 
@@ -1802,6 +2922,40 @@
         }
       };
 
+      const handleSubmitRevisionQuiz = (e) => {
+        e.preventDefault();
+        const unanswered = revisionQuestions.filter((q) => revisionAnswers[q.id] === undefined);
+        if (unanswered.length > 0) {
+          notify(`Réponds aux ${unanswered.length} question(s) restante(s) pour corriger ta révision.`, 'error');
+          return;
+        }
+
+        let correctCount = 0;
+        const details = revisionQuestions.map((q) => {
+          const chosen = revisionAnswers[q.id];
+          const hasCorrectIndex = q.correct_option_index !== undefined && q.correct_option_index !== null;
+          const isCorrect = hasCorrectIndex && Number(chosen) === Number(q.correct_option_index);
+          if (isCorrect) correctCount += 1;
+          return {
+            id: q.id,
+            chosen,
+            correctIndex: hasCorrectIndex ? Number(q.correct_option_index) : null,
+            isCorrect,
+            explanation: q.explanation,
+          };
+        });
+
+        const total = revisionQuestions.length;
+        const score20 = total > 0 ? Math.round((correctCount / total) * 20 * 10) / 10 : 20;
+        setRevisionResult({
+          correctCount,
+          total,
+          score20,
+          details,
+        });
+        notify(`Révision terminée : ${score20}/20 (${correctCount}/${total}). Ta validation officielle 20/20 reste acquise !`, 'success');
+      };
+
       return (
         <div className="space-y-6">
           {/* Barre de retour */}
@@ -1819,7 +2973,7 @@
 
             <div className="flex items-center gap-3">
               <div className="px-4 py-2 rounded-2xl bg-slate-100 text-right">
-                <div className="text-[10px] font-bold uppercase text-slate-500">Score Capsule</div>
+                <div className="text-[10px] font-bold uppercase text-slate-500">Score Officiel</div>
                 <div className="text-base font-black text-emerald-700">
                   {lastQuizFeedback
                     ? `${lastQuizFeedback.score20} / 20`
@@ -2018,15 +3172,48 @@
                   <div className="p-5 sm:p-8 space-y-6">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
                       <div>
-                        <h3 className="text-lg font-black text-slate-900">Évaluation de maîtrise (Exigence 20/20)</h3>
-                        <p className="text-xs sm:text-sm text-slate-500">
-                          Les questions déjà réussies restent acquises. Tu ne repasses que celles qui restent à valider.
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-lg font-black text-slate-900">
+                            {isRevisionMode
+                              ? 'Mode Révision & Entraînement Libre'
+                              : 'Évaluation de maîtrise (Exigence 20/20)'}
+                          </h3>
+                          {isRevisionMode && (
+                            <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-extrabold">
+                              Validation 20/20 conservée
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+                          {isRevisionMode
+                            ? 'Entraîne-toi librement sur toutes les questions du chapitre sans risque de perdre ta validation.'
+                            : 'Les questions déjà réussies restent acquises. Tu ne repasses que celles qui restent à valider.'}
                         </p>
                       </div>
+
                       {currentUser && (
-                        <span className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 text-xs font-extrabold border border-emerald-200">
-                          {quizQuestions.length} question(s) restante(s)
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {isRevisionMode ? (
+                            <button
+                              type="button"
+                              onClick={() => setIsRevisionMode(false)}
+                              className="px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-extrabold"
+                            >
+                              Quitter la révision
+                            </button>
+                          ) : (
+                            (isAlreadyValidated || quizQuestions.length === 0) && (
+                              <button
+                                type="button"
+                                onClick={startRevisionQuiz}
+                                className="px-3.5 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-xs font-extrabold inline-flex items-center gap-1.5"
+                              >
+                                <Icon name="RotateCcw" className="w-3.5 h-3.5" />
+                                <span>Refaire le quiz pour réviser</span>
+                              </button>
+                            )
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -2038,7 +3225,165 @@
                           Connecte-toi avec ton code personnel à 4 caractères pour passer l'évaluation et débloquer la suite.
                         </p>
                       </div>
+                    ) : isRevisionMode ? (
+                      /* MODE RÉVISION LIBRE (APRÈS VALIDATION 20/20) */
+                      <div className="space-y-6">
+                        {isLoadingRevision ? (
+                          <div className="p-12 text-center text-sm font-bold text-slate-500">
+                            Chargement de toutes les questions de révision...
+                          </div>
+                        ) : revisionQuestions.length === 0 ? (
+                          <div className="p-8 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-3">
+                            <p className="text-sm font-bold text-slate-700">
+                              Aucune question disponible en mode révision pour cette capsule.
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => setIsRevisionMode(false)}
+                              className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold"
+                            >
+                              Retour
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            {revisionResult && (
+                              <div className="p-5 rounded-2xl bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-300 space-y-3">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div>
+                                    <span className="text-xs font-extrabold uppercase text-emerald-700">
+                                      Bilan de ta séance de révision
+                                    </span>
+                                    <div className="text-2xl font-black text-slate-900">
+                                      Note d'entraînement : {revisionResult.score20} / 20 ({revisionResult.correctCount}/
+                                      {revisionResult.total})
+                                    </div>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRevisionAnswers({});
+                                      setRevisionResult(null);
+                                    }}
+                                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm"
+                                  >
+                                    <Icon name="RotateCcw" className="w-3.5 h-3.5" />
+                                    <span>Recommencer l'entraînement</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            <form onSubmit={handleSubmitRevisionQuiz} className="space-y-6">
+                              {revisionQuestions.map((q, idx) => {
+                                const qFeedback = revisionResult?.details.find((d) => d.id === q.id);
+                                return (
+                                  <div
+                                    key={q.id}
+                                    className={`p-5 rounded-2xl border space-y-3 ${
+                                      qFeedback
+                                        ? qFeedback.isCorrect
+                                          ? 'bg-emerald-50/60 border-emerald-300'
+                                          : 'bg-rose-50/60 border-rose-300'
+                                        : 'bg-slate-50 border-slate-200'
+                                    }`}
+                                  >
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div className="font-extrabold text-sm sm:text-base text-slate-900">
+                                        <span className="text-emerald-700 mr-2">Question {idx + 1}.</span>
+                                        <MathText text={q.question_text} />
+                                      </div>
+                                      {qFeedback && (
+                                        <span
+                                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold shrink-0 ${
+                                            qFeedback.isCorrect
+                                              ? 'bg-emerald-600 text-white'
+                                              : 'bg-rose-600 text-white'
+                                          }`}
+                                        >
+                                          {qFeedback.isCorrect ? 'Correct' : 'À revoir'}
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                      {(Array.isArray(q.options) ? q.options : []).map((opt, optIdx) => {
+                                        const isSelected = revisionAnswers[q.id] === optIdx;
+                                        const isGoodOption =
+                                          qFeedback &&
+                                          qFeedback.correctIndex !== null &&
+                                          qFeedback.correctIndex === optIdx;
+                                        const isWrongChosen = qFeedback && isSelected && !qFeedback.isCorrect;
+
+                                        return (
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(revisionResult)}
+                                            key={optIdx}
+                                            onClick={() =>
+                                              setRevisionAnswers((prev) => ({
+                                                ...prev,
+                                                [q.id]: optIdx,
+                                              }))
+                                            }
+                                            className={`p-3.5 rounded-xl border-2 text-left text-xs sm:text-sm font-semibold transition-all flex items-center gap-3 ${
+                                              isGoodOption
+                                                ? 'border-emerald-600 bg-emerald-100 text-emerald-950'
+                                                : isWrongChosen
+                                                ? 'border-rose-500 bg-rose-100 text-rose-950'
+                                                : isSelected
+                                                ? 'border-amber-500 bg-amber-50 text-amber-950'
+                                                : 'border-slate-200 bg-white hover:border-slate-300 text-slate-700'
+                                            }`}
+                                          >
+                                            <span
+                                              className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-black shrink-0 ${
+                                                isGoodOption
+                                                  ? 'bg-emerald-600 text-white'
+                                                  : isWrongChosen
+                                                  ? 'bg-rose-600 text-white'
+                                                  : isSelected
+                                                  ? 'bg-amber-500 text-white'
+                                                  : 'bg-slate-100 text-slate-600'
+                                              }`}
+                                            >
+                                              {String.fromCharCode(65 + optIdx)}
+                                            </span>
+                                            <MathText text={opt} />
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+
+                                    {qFeedback && q.explanation && (
+                                      <div className="mt-2 p-3.5 rounded-xl bg-white border border-slate-200 text-slate-800 text-xs sm:text-sm flex items-start gap-2.5">
+                                        <Icon name="Lightbulb" className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                        <div>
+                                          <span className="font-extrabold block text-slate-900">Explication :</span>
+                                          <p className="mt-0.5 leading-relaxed">
+                                            <MathText text={q.explanation} />
+                                          </p>
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+
+                              {!revisionResult && (
+                                <button
+                                  type="submit"
+                                  className="w-full py-4 rounded-2xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-sm sm:text-base shadow-lg transition-all"
+                                >
+                                  Corriger mon entraînement
+                                </button>
+                              )}
+                            </form>
+                          </>
+                        )}
+                      </div>
                     ) : (
+                      /* MODE VALIDATION OFFICIELLE 20/20 */
                       <>
                         {lastQuizFeedback && (
                           <div
@@ -2067,24 +3412,35 @@
                             <Icon name="Award" className="w-14 h-14 mx-auto text-amber-300" />
                             <h4 className="text-2xl font-black">Bravo ! Tu as obtenu 20/20 sur cette capsule !</h4>
                             <p className="text-sm text-emerald-100 max-w-md mx-auto">
-                              Toutes les notions de cette leçon sont parfaitement acquises. Tu peux maintenant passer à la suite.
+                              Toutes les notions de cette leçon sont parfaitement acquises. Tu peux refaire le quiz à tout moment pour réviser ou passer à la suite.
                             </p>
-                            {nextCapsule && (isPremiumActive || nextCapsule.is_free_preview) ? (
+                            <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
                               <button
-                                onClick={() => onSelectNextCapsule(nextCapsule.id)}
-                                className="px-6 py-3.5 rounded-2xl bg-white text-emerald-800 hover:bg-emerald-50 font-extrabold text-sm shadow-lg inline-flex items-center gap-2"
+                                type="button"
+                                onClick={startRevisionQuiz}
+                                className="px-5 py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold text-sm shadow-lg inline-flex items-center gap-2 transition-all"
                               >
-                                <span>Passer à la capsule suivante : {nextCapsule.title}</span>
-                                <Icon name="ChevronRight" className="w-4 h-4" />
+                                <Icon name="RotateCcw" className="w-4 h-4" />
+                                <span>Refaire le quiz pour réviser</span>
                               </button>
-                            ) : (
-                              <button
-                                onClick={onBack}
-                                className="px-6 py-3.5 rounded-2xl bg-white text-emerald-800 hover:bg-emerald-50 font-extrabold text-sm shadow-lg"
-                              >
-                                Retourner au tableau de bord
-                              </button>
-                            )}
+
+                              {nextCapsule && (isPremiumActive || nextCapsule.is_free_preview) ? (
+                                <button
+                                  onClick={() => onSelectNextCapsule(nextCapsule.id)}
+                                  className="px-6 py-3.5 rounded-2xl bg-white text-emerald-800 hover:bg-emerald-50 font-extrabold text-sm shadow-lg inline-flex items-center gap-2"
+                                >
+                                  <span>Capsule suivante : {nextCapsule.title}</span>
+                                  <Icon name="ChevronRight" className="w-4 h-4" />
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={onBack}
+                                  className="px-6 py-3.5 rounded-2xl bg-white text-emerald-800 hover:bg-emerald-50 font-extrabold text-sm shadow-lg"
+                                >
+                                  Retourner au tableau de bord
+                                </button>
+                              )}
+                            </div>
                           </div>
                         ) : (
                           <form onSubmit={handleSubmitQuiz} className="space-y-6">
@@ -2196,6 +3552,11 @@
       const [adminWhatsapp, setAdminWhatsapp] = useState(db.platform_settings.admin_whatsapp_number || '');
       const [waveNumber, setWaveNumber] = useState(db.platform_settings.wave_receiver_number || '');
 
+      // États création rapide de Module
+      const [newModSubjectId, setNewModSubjectId] = useState(db.subjects[0]?.id || '');
+      const [newModTitle, setNewModTitle] = useState('');
+      const [newModDescription, setNewModDescription] = useState('');
+
       const [newCapModuleId, setNewCapModuleId] = useState(db.modules[0]?.id || '');
       const [newCapTitle, setNewCapTitle] = useState('');
       const [newCapVideoId, setNewCapVideoId] = useState('');
@@ -2266,6 +3627,12 @@
       }, [db.platform_settings]);
 
       useEffect(() => {
+        if (!newModSubjectId && db.subjects.length > 0) {
+          setNewModSubjectId(db.subjects[0].id);
+        }
+      }, [db.subjects, newModSubjectId]);
+
+      useEffect(() => {
         if (!newCapModuleId && db.modules.length > 0) {
           setNewCapModuleId(db.modules[0].id);
         }
@@ -2307,6 +3674,40 @@
           loadQuestionsForAdminCapsule(selectedQuizCapsuleId);
         }
       }, [adminTab, selectedQuizCapsuleId]);
+
+      const handleAddModule = async (e) => {
+        e.preventDefault();
+        if (!newModSubjectId || !newModTitle.trim()) {
+          notify('Sélectionne une matière et saisis le titre du module.', 'error');
+          return;
+        }
+        const existingMods = db.modules.filter((m) => m.subject_id === newModSubjectId);
+        const nextOrder = existingMods.reduce((max, m) => Math.max(max, Number(m.order_index) || 0), 0) + 1;
+
+        try {
+          const response = await fetch(`${SUPABASE_URL}/rest/v1/modules`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              apikey: SUPABASE_ANON_KEY,
+              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            },
+            body: JSON.stringify({
+              subject_id: newModSubjectId,
+              title: newModTitle.trim(),
+              description: newModDescription.trim() || null,
+              order_index: nextOrder,
+            }),
+          });
+          if (!response.ok) throw new Error('Création du module refusée par Supabase.');
+          setNewModTitle('');
+          setNewModDescription('');
+          await onRefreshCatalog();
+          notify('Nouveau module créé !', 'success');
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
 
       const handleAddQuizQuestion = async (e) => {
         e.preventDefault();
@@ -2954,6 +4355,59 @@
 
           {adminTab === 'content' && (
             <div className="space-y-6">
+              {/* Création rapide d'un nouveau Module */}
+              <form
+                onSubmit={handleAddModule}
+                className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
+              >
+                <div className="md:col-span-3">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Matière & Classe</label>
+                  <select
+                    value={newModSubjectId}
+                    onChange={(e) => setNewModSubjectId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm bg-white"
+                  >
+                    {db.subjects.map((sub) => {
+                      const lvl = db.levels.find((l) => l.id === sub.level_id);
+                      return (
+                        <option key={sub.id} value={sub.id}>
+                          {sub.name} ({lvl?.name || ''})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div className="md:col-span-4">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Titre du nouveau Module *</label>
+                  <input
+                    type="text"
+                    required
+                    value={newModTitle}
+                    onChange={(e) => setNewModTitle(e.target.value)}
+                    placeholder="Ex: Module 3 : Fonctions Logarithmes"
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm"
+                  />
+                </div>
+                <div className="md:col-span-3">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Description (Optionnel)</label>
+                  <input
+                    type="text"
+                    value={newModDescription}
+                    onChange={(e) => setNewModDescription(e.target.value)}
+                    placeholder="Objectifs du chapitre..."
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 text-xs sm:text-sm"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <button
+                    type="submit"
+                    className="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs shadow-sm"
+                  >
+                    + Créer Module
+                  </button>
+                </div>
+              </form>
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <form
                   onSubmit={handleAddCapsule}
