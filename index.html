@@ -1542,7 +1542,6 @@
                 </button>
 
                 {!currentUser ? (
-                  /* PARCOURS VISITEUR NON CONNECTÉ (SANS AFFICHER LES ABONNEMENTS) */
                   guestGateStep === 'ask' ? (
                     <div className="space-y-6 text-center pt-2">
                       <div className="w-14 h-14 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
@@ -1704,7 +1703,6 @@
                     </form>
                   )
                 ) : (
-                  /* PARCOURS ÉLÈVE CONNECTÉ (NON ACTIF OU EXPIRÉ) : AFFICHAGE DES ABONNEMENTS */
                   <>
                     <div className="space-y-2">
                       <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100 text-amber-800 text-xs font-extrabold">
@@ -3226,7 +3224,6 @@
                         </p>
                       </div>
                     ) : isRevisionMode ? (
-                      /* MODE RÉVISION LIBRE (APRÈS VALIDATION 20/20) */
                       <div className="space-y-6">
                         {isLoadingRevision ? (
                           <div className="p-12 text-center text-sm font-bold text-slate-500">
@@ -3383,7 +3380,6 @@
                         )}
                       </div>
                     ) : (
-                      /* MODE VALIDATION OFFICIELLE 20/20 */
                       <>
                         {lastQuizFeedback && (
                           <div
@@ -3552,12 +3548,14 @@
       const [adminWhatsapp, setAdminWhatsapp] = useState(db.platform_settings.admin_whatsapp_number || '');
       const [waveNumber, setWaveNumber] = useState(db.platform_settings.wave_receiver_number || '');
 
-      // États création rapide de Module
+      // États création rapide de Module (sert aussi de filtre Matière pour Modules & Capsules)
       const [newModSubjectId, setNewModSubjectId] = useState(db.subjects[0]?.id || '');
       const [newModTitle, setNewModTitle] = useState('');
       const [newModDescription, setNewModDescription] = useState('');
 
-      const [newCapModuleId, setNewCapModuleId] = useState(db.modules[0]?.id || '');
+      // États création / édition de Capsule
+      const [editingCapsuleId, setEditingCapsuleId] = useState(null);
+      const [newCapModuleId, setNewCapModuleId] = useState('');
       const [newCapTitle, setNewCapTitle] = useState('');
       const [newCapVideoId, setNewCapVideoId] = useState('');
       const [newCapPdfId, setNewCapPdfId] = useState('');
@@ -3573,6 +3571,20 @@
       const [newQOpts, setNewQOpts] = useState(['', '', '', '']);
       const [newQCorrectIdx, setNewQCorrectIdx] = useState(0);
       const [newQExplanation, setNewQExplanation] = useState('');
+
+      // Modules filtrés selon la matière (subject) sélectionnée
+      const filteredAdminModules = useMemo(() => {
+        if (!newModSubjectId) return db.modules;
+        return db.modules
+          .filter((m) => m.subject_id === newModSubjectId)
+          .sort((a, b) => (Number(a.order_index) || 0) - (Number(b.order_index) || 0));
+      }, [db.modules, newModSubjectId]);
+
+      // Capsules filtrées selon la matière (subject) sélectionnée
+      const filteredAdminCapsules = useMemo(() => {
+        const modIds = filteredAdminModules.map((m) => m.id);
+        return db.capsules.filter((c) => modIds.includes(c.module_id));
+      }, [db.capsules, filteredAdminModules]);
 
       const stats = useMemo(() => {
         const total = db.users.length;
@@ -3632,11 +3644,17 @@
         }
       }, [db.subjects, newModSubjectId]);
 
+      // Mettre à jour automatiquement le module sélectionné quand on change de matière
       useEffect(() => {
-        if (!newCapModuleId && db.modules.length > 0) {
-          setNewCapModuleId(db.modules[0].id);
+        if (filteredAdminModules.length > 0) {
+          const stillExists = filteredAdminModules.some((m) => m.id === newCapModuleId);
+          if (!stillExists) {
+            setNewCapModuleId(filteredAdminModules[0].id);
+          }
+        } else {
+          setNewCapModuleId('');
         }
-      }, [db.modules, newCapModuleId]);
+      }, [filteredAdminModules, newCapModuleId]);
 
       useEffect(() => {
         if (adminTab === 'content') {
@@ -3704,6 +3722,111 @@
           setNewModDescription('');
           await onRefreshCatalog();
           notify('Nouveau module créé !', 'success');
+        } catch (err) {
+          notify(err.message, 'error');
+        }
+      };
+
+      const startEditCapsule = (cap) => {
+        setEditingCapsuleId(cap.id);
+        setNewCapModuleId(cap.module_id);
+        setNewCapTitle(cap.title || '');
+        setNewCapVideoId(cap.video_drive_id || '');
+        setNewCapPdfId(cap.pdf_drive_id || '');
+        setNewCapExId(cap.exercises_drive_id || '');
+        setNewCapFree(Boolean(cap.is_free_preview));
+        // Synchronise aussi la matière sélectionnée avec le module de la capsule
+        const mod = db.modules.find((m) => m.id === cap.module_id);
+        if (mod?.subject_id) setNewModSubjectId(mod.subject_id);
+      };
+
+      const cancelEditCapsule = () => {
+        setEditingCapsuleId(null);
+        setNewCapTitle('');
+        setNewCapVideoId('');
+        setNewCapPdfId('');
+        setNewCapExId('');
+        setNewCapFree(false);
+      };
+
+      const handleSaveCapsule = async (e) => {
+        e.preventDefault();
+        const cleanVideoId = extractDriveId(newCapVideoId);
+        const cleanPdfId = extractDriveId(newCapPdfId);
+        const cleanExId = extractDriveId(newCapExId);
+
+        if (!newCapModuleId || !newCapTitle.trim()) {
+          notify('Sélectionne un module et saisis le titre de la capsule.', 'error');
+          return;
+        }
+
+        try {
+          if (editingCapsuleId) {
+            // MODE MODIFICATION (PATCH)
+            const response = await fetch(
+              `${SUPABASE_URL}/rest/v1/capsules?id=eq.${editingCapsuleId}`,
+              {
+                method: 'PATCH',
+                headers: {
+                  'Content-Type': 'application/json',
+                  apikey: SUPABASE_ANON_KEY,
+                  Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+                },
+                body: JSON.stringify({
+                  module_id: newCapModuleId,
+                  title: newCapTitle.trim(),
+                  video_drive_id: cleanVideoId || null,
+                  pdf_drive_id: cleanPdfId || null,
+                  exercises_drive_id: cleanExId || null,
+                  is_free_preview: newCapFree,
+                }),
+              }
+            );
+            if (!response.ok) {
+              let detail = '';
+              try {
+                const errBody = await response.json();
+                detail = errBody.message || '';
+              } catch {}
+              throw new Error(`Modification refusée par Supabase${detail ? ` (${detail})` : ''}.`);
+            }
+            notify('Capsule modifiée avec succès !', 'success');
+          } else {
+            // MODE CRÉATION (POST)
+            const existingInMod = db.capsules.filter((c) => c.module_id === newCapModuleId);
+            const nextOrder =
+              existingInMod.reduce((max, c) => Math.max(max, Number(c.order_index) || 0), 0) + 1;
+
+            const response = await fetch(`${SUPABASE_URL}/rest/v1/capsules`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                apikey: SUPABASE_ANON_KEY,
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              },
+              body: JSON.stringify({
+                module_id: newCapModuleId,
+                title: newCapTitle.trim(),
+                order_index: nextOrder,
+                video_drive_id: cleanVideoId || null,
+                pdf_drive_id: cleanPdfId || null,
+                exercises_drive_id: cleanExId || null,
+                is_free_preview: newCapFree,
+              }),
+            });
+            if (!response.ok) {
+              let detail = '';
+              try {
+                const errBody = await response.json();
+                detail = errBody.message || '';
+              } catch {}
+              throw new Error(`Ajout refusé par Supabase${detail ? ` (${detail})` : ''}.`);
+            }
+            notify('Nouvelle capsule enregistrée dans Supabase !', 'success');
+          }
+
+          await Promise.all([onLoadFullCapsules(), onRefreshCatalog()]);
+          cancelEditCapsule();
         } catch (err) {
           notify(err.message, 'error');
         }
@@ -3899,59 +4022,6 @@
           }
           await onRefreshCatalog();
           notify('Paramètres WhatsApp & Wave enregistrés.', 'success');
-        } catch (err) {
-          notify(err.message, 'error');
-        }
-      };
-
-      const handleAddCapsule = async (e) => {
-        e.preventDefault();
-        const cleanVideoId = extractDriveId(newCapVideoId);
-        const cleanPdfId = extractDriveId(newCapPdfId);
-        const cleanExId = extractDriveId(newCapExId);
-
-        if (!newCapModuleId || !newCapTitle.trim() || !cleanVideoId || !cleanPdfId) {
-          notify('Remplis le module, le titre, la vidéo Drive et le PDF Drive.', 'error');
-          return;
-        }
-
-        const existingInMod = db.capsules.filter((c) => c.module_id === newCapModuleId);
-        const nextOrder = existingInMod.reduce((max, c) => Math.max(max, Number(c.order_index) || 0), 0) + 1;
-
-        try {
-          const response = await fetch(`${SUPABASE_URL}/rest/v1/capsules`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              apikey: SUPABASE_ANON_KEY,
-              Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-            },
-            body: JSON.stringify({
-              module_id: newCapModuleId,
-              title: newCapTitle.trim(),
-              order_index: nextOrder,
-              video_drive_id: cleanVideoId,
-              pdf_drive_id: cleanPdfId,
-              exercises_drive_id: cleanExId || null,
-              is_free_preview: newCapFree,
-            }),
-          });
-          if (!response.ok) {
-            let detail = '';
-            try {
-              const errBody = await response.json();
-              detail = errBody.message || '';
-            } catch {}
-            throw new Error(`Ajout refusé par Supabase${detail ? ` (${detail})` : ''}.`);
-          }
-
-          await Promise.all([onLoadFullCapsules(), onRefreshCatalog()]);
-          setNewCapTitle('');
-          setNewCapVideoId('');
-          setNewCapPdfId('');
-          setNewCapExId('');
-          setNewCapFree(false);
-          notify('Nouvelle capsule enregistrée dans Supabase !', 'success');
         } catch (err) {
           notify(err.message, 'error');
         }
@@ -4355,13 +4425,13 @@
 
           {adminTab === 'content' && (
             <div className="space-y-6">
-              {/* Création rapide d'un nouveau Module */}
+              {/* Création rapide d'un nouveau Module + Filtre Matière */}
               <form
                 onSubmit={handleAddModule}
                 className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm grid grid-cols-1 md:grid-cols-12 gap-3 items-end"
               >
                 <div className="md:col-span-3">
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Matière & Classe</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Matière & Classe (Filtre)</label>
                   <select
                     value={newModSubjectId}
                     onChange={(e) => setNewModSubjectId(e.target.value)}
@@ -4410,15 +4480,15 @@
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 <form
-                  onSubmit={handleAddCapsule}
+                  onSubmit={handleSaveCapsule}
                   className="lg:col-span-5 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4 h-fit"
                 >
                   <h3 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                    <Icon name="Plus" className="w-5 h-5 text-emerald-600" />
-                    <span>Ajouter une Capsule Google Drive</span>
+                    <Icon name={editingCapsuleId ? 'Edit3' : 'Plus'} className="w-5 h-5 text-emerald-600" />
+                    <span>{editingCapsuleId ? 'Modifier la Capsule' : 'Ajouter une Capsule Google Drive'}</span>
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Astuce : vous pouvez coller directement le lien complet Google Drive, l'ID sera extrait automatiquement.
+                    Astuce : vous pouvez coller directement le lien complet Google Drive, l'ID sera extrait automatiquement. Les ID vidéo et PDF sont optionnels.
                   </p>
 
                   <div>
@@ -4428,11 +4498,15 @@
                       onChange={(e) => setNewCapModuleId(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white"
                     >
-                      {db.modules.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.title}
-                        </option>
-                      ))}
+                      {filteredAdminModules.length === 0 ? (
+                        <option value="">Aucun module pour cette matière</option>
+                      ) : (
+                        filteredAdminModules.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.title}
+                          </option>
+                        ))
+                      )}
                     </select>
                   </div>
 
@@ -4449,10 +4523,9 @@
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo Google Drive *</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo Google Drive (Optionnel)</label>
                     <input
                       type="text"
-                      required
                       value={newCapVideoId}
                       onChange={(e) => setNewCapVideoId(e.target.value)}
                       placeholder="https://drive.google.com/file/d/... ou ID"
@@ -4461,10 +4534,9 @@
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Cours PDF Google Drive *</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Cours PDF Google Drive (Optionnel)</label>
                     <input
                       type="text"
-                      required
                       value={newCapPdfId}
                       onChange={(e) => setNewCapPdfId(e.target.value)}
                       placeholder="https://drive.google.com/file/d/... ou ID"
@@ -4495,54 +4567,90 @@
                     <span>Offrir cette capsule en aperçu gratuit</span>
                   </label>
 
-                  <button
-                    type="submit"
-                    className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-sm"
-                  >
-                    Enregistrer la capsule
-                  </button>
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      className="flex-1 py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-sm"
+                    >
+                      {editingCapsuleId ? 'Mettre à jour la capsule' : 'Enregistrer la capsule'}
+                    </button>
+                    {editingCapsuleId && (
+                      <button
+                        type="button"
+                        onClick={cancelEditCapsule}
+                        className="px-4 py-3 rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-sm"
+                      >
+                        Annuler
+                      </button>
+                    )}
+                  </div>
                 </form>
 
                 <div className="lg:col-span-7 bg-white p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
                   <h3 className="text-lg font-black text-slate-900">
-                    Catalogue actuel ({db.capsules.length} capsules)
+                    Catalogue filtré ({filteredAdminCapsules.length} capsule{filteredAdminCapsules.length > 1 ? 's' : ''})
                   </h3>
                   <div className="divide-y divide-slate-100 max-h-[480px] overflow-y-auto pr-1">
-                    {db.capsules.map((cap) => {
-                      const mod = db.modules.find((m) => m.id === cap.module_id);
-                      const isSelectedForQuiz = selectedQuizCapsuleId === cap.id;
-                      return (
-                        <div
-                          key={cap.id}
-                          className={`py-3.5 px-3 rounded-xl flex items-center justify-between gap-3 transition-colors ${
-                            isSelectedForQuiz ? 'bg-emerald-50/70' : ''
-                          }`}
-                        >
-                          <div>
-                            <div className="text-[11px] font-bold text-emerald-700">{mod?.title}</div>
-                            <div className="font-bold text-sm text-slate-900">{cap.title}</div>
+                    {filteredAdminCapsules.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-slate-500">
+                        Aucune capsule pour la matière sélectionnée.
+                      </div>
+                    ) : (
+                      filteredAdminCapsules.map((cap) => {
+                        const mod = db.modules.find((m) => m.id === cap.module_id);
+                        const isSelectedForQuiz = selectedQuizCapsuleId === cap.id;
+                        return (
+                          <div
+                            key={cap.id}
+                            className={`py-3.5 px-3 rounded-xl flex items-center justify-between gap-3 transition-colors ${
+                              isSelectedForQuiz ? 'bg-emerald-50/70' : ''
+                            }`}
+                          >
+                            <div>
+                              <div className="text-[11px] font-bold text-emerald-700">{mod?.title}</div>
+                              <div className="font-bold text-sm text-slate-900">{cap.title}</div>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                {!cap.video_drive_id && (
+                                  <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 text-[10px] font-bold">
+                                    Vidéo manquante
+                                  </span>
+                                )}
+                                {!cap.pdf_drive_id && (
+                                  <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 text-[10px] font-bold">
+                                    PDF manquant
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {cap.is_free_preview && (
+                                <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
+                                  Gratuit
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => startEditCapsule(cap)}
+                                className="px-3 py-1.5 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 text-xs font-bold transition-colors"
+                              >
+                                Modifier
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedQuizCapsuleId(cap.id)}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                                  isSelectedForQuiz
+                                    ? 'bg-emerald-600 text-white'
+                                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                                }`}
+                              >
+                                Gérer Quiz
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2 shrink-0">
-                            {cap.is_free_preview && (
-                              <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-extrabold">
-                                Gratuit
-                              </span>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setSelectedQuizCapsuleId(cap.id)}
-                              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
-                                isSelectedForQuiz
-                                  ? 'bg-emerald-600 text-white'
-                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                              }`}
-                            >
-                              Gérer Quiz
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })
+                    )}
                   </div>
                 </div>
               </div>
