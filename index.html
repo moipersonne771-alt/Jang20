@@ -2768,6 +2768,127 @@
       const [isVideoLoading, setIsVideoLoading] = useState(true);
       const [isCinemaMode, setIsCinemaMode] = useState(false);
       const [isPlaying, setIsPlaying] = useState(false);
+      const [isRevisionMode, setIsRevisionMode] = useState(false);
+      const [isLoadingRevision, setIsLoadingRevision] = useState(false);
+      const [revisionQuestions, setRevisionQuestions] = useState([]);
+      const [revisionAnswers, setRevisionAnswers] = useState({});
+      const [revisionResult, setRevisionResult] = useState(null);
+
+      const capsule = useMemo(
+        () => db.capsules.find((c) => c.id === capsuleId) || null,
+        [db.capsules, capsuleId]
+      );
+      const moduleObj = useMemo(
+        () => (capsule ? db.modules.find((m) => m.id === capsule.module_id) || null : null),
+        [db.modules, capsule]
+      );
+      const currentProgress = useMemo(
+        () =>
+          currentUser
+            ? db.student_capsule_progress.find(
+                (p) => p.user_id === currentUser.id && p.capsule_id === capsuleId
+              ) || null
+            : null,
+        [db.student_capsule_progress, currentUser, capsuleId]
+      );
+      const isAlreadyValidated = Boolean(
+        currentProgress && (currentProgress.is_completed || Number(currentProgress.score_out_of_20) >= 20)
+      );
+      const nextCapsule = useMemo(() => {
+        if (!capsule) return null;
+        const siblings = db.capsules
+          .filter((c) => c.module_id === capsule.module_id)
+          .sort((a, b) => (Number(a.order_index) || 0) - (Number(b.order_index) || 0));
+        const idx = siblings.findIndex((c) => c.id === capsule.id);
+        return idx >= 0 && idx < siblings.length - 1 ? siblings[idx + 1] : null;
+      }, [db.capsules, capsule]);
+
+      const loadCapsuleData = useCallback(async () => {
+        if (!capsuleId) return;
+        setIsLoadingCapsule(true);
+        try {
+          // 1. Chargement des liens Vidéo / PDF / Exercices depuis Supabase
+          let content = null;
+          const res = await fetch(
+            `${SUPABASE_URL}/rest/v1/capsules?select=id,video_drive_id,pdf_drive_id,exercises_drive_id&id=eq.${capsuleId}`,
+            {
+              headers: {
+                apikey: SUPABASE_ANON_KEY,
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              },
+            }
+          );
+          if (res.ok) {
+            const rows = await res.json();
+            if (Array.isArray(rows) && rows[0]) {
+              content = rows[0];
+            }
+          }
+          setDriveContent(content || capsule);
+
+          // 2. Chargement des questions du quiz si l'élève est connecté
+          if (currentUser && callSupabaseRpc) {
+            try {
+              const quizRes = await callSupabaseRpc('get_capsule_quiz_for_student', {
+                p_user_id: currentUser.id,
+                p_capsule_id: capsuleId,
+              });
+              if (quizRes && quizRes.success && Array.isArray(quizRes.questions)) {
+                setQuizQuestions(quizRes.questions);
+                mergeQuestionsIntoLocalBank(capsuleId, quizRes.questions);
+              } else {
+                setQuizQuestions([]);
+              }
+            } catch (err) {
+              if (String(err?.message || '').toLowerCase().includes('expir')) {
+                onSubscriptionExpired?.();
+              }
+              setQuizQuestions([]);
+            }
+          } else {
+            setQuizQuestions([]);
+          }
+        } catch {
+          setDriveContent(capsule);
+          setQuizQuestions([]);
+        } finally {
+          setIsLoadingCapsule(false);
+        }
+      }, [capsuleId, capsule, currentUser, callSupabaseRpc, onSubscriptionExpired]);
+
+      const startRevisionQuiz = useCallback(async () => {
+        setIsRevisionMode(true);
+        setIsLoadingRevision(true);
+        setRevisionResult(null);
+        setRevisionAnswers({});
+        try {
+          let rows = [];
+          const res = await fetch(
+            `${SUPABASE_URL}/rest/v1/quiz_questions?select=id,question_text,options,correct_option_index,explanation,order_index&capsule_id=eq.${capsuleId}&order=order_index.asc`,
+            {
+              headers: {
+                apikey: SUPABASE_ANON_KEY,
+                Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+              },
+            }
+          );
+          if (res.ok) {
+            const json = await res.json();
+            if (Array.isArray(json)) rows = json;
+          }
+          if (rows.length === 0) {
+            const localBank = readLocalQuestionBank();
+            if (Array.isArray(localBank[capsuleId])) {
+              rows = localBank[capsuleId];
+            }
+          }
+          setRevisionQuestions(rows);
+        } catch {
+          setRevisionQuestions([]);
+        } finally {
+          setIsLoadingRevision(false);
+        }
+      }, [capsuleId]);
 
       const sendYouTubeCommand = (func, args = []) => {
         const iframe = document.getElementById('capsule-video-iframe');
