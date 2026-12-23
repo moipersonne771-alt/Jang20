@@ -246,11 +246,39 @@
     const extractDriveId = (input) => {
       if (!input) return '';
       const trimmed = input.trim();
+      // Support des liens YouTube (youtube.com/watch?v=..., youtu.be/..., youtube.com/embed/...)
+      const matchYt = trimmed.match(/(?:youtube\.com\/(?:watch\?v=|embed\/|shorts\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+      if (matchYt && matchYt[1]) return matchYt[1];
+      // Support des liens Google Drive (/d/... ou ?id=...)
       const matchFile = trimmed.match(/\/d\/([a-zA-Z0-9_-]{10,})/);
       if (matchFile && matchFile[1]) return matchFile[1];
       const matchParam = trimmed.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
       if (matchParam && matchParam[1]) return matchParam[1];
       return trimmed;
+    };
+
+    const isYouTubeId = (id) => {
+      if (!id) return false;
+      const clean = id.trim();
+      return /^[a-zA-Z0-9_-]{11}$/.test(clean);
+    };
+
+    const buildVideoEmbedUrl = (videoId) => {
+      if (!videoId) return '';
+      const clean = videoId.trim();
+      if (isYouTubeId(clean)) {
+        return `https://www.youtube-nocookie.com/embed/${clean}?rel=0&modestbranding=1`;
+      }
+      return `https://drive.google.com/file/d/${clean}/preview`;
+    };
+
+    const buildVideoExternalUrl = (videoId) => {
+      if (!videoId) return '';
+      const clean = videoId.trim();
+      if (isYouTubeId(clean)) {
+        return `https://www.youtube.com/watch?v=${clean}`;
+      }
+      return `https://drive.google.com/file/d/${clean}/view`;
     };
 
     // ============================================================================
@@ -2712,7 +2740,7 @@
       const [quizQuestions, setQuizQuestions] = useState([]);
       const [isLoadingCapsule, setIsLoadingCapsule] = useState(true);
       const [isSubmittingQuiz, setIsSubmittingQuiz] = useState(false);
-
+      const [isVideoLoading, setIsVideoLoading] = useState(true);
       // États dédiés au Mode Révision / Entraînement libre (après validation 20/20)
       const [isRevisionMode, setIsRevisionMode] = useState(startInRevision);
       const [revisionQuestions, setRevisionQuestions] = useState([]);
@@ -2864,6 +2892,7 @@
         setSelectedAnswers({});
         setRevisionResult(null);
         setRevisionAnswers({});
+        setIsVideoLoading(true);
         loadCapsuleData();
         if (startInRevision) {
           startRevisionQuiz();
@@ -3069,7 +3098,18 @@
                     {driveContent?.video_drive_id ? (
                       <>
                         <div className="flex flex-wrap items-center justify-between gap-2 px-1 sm:px-0">
-                          <h3 className="font-bold text-slate-800 text-sm">Lecteur Vidéo du Cours</h3>
+                          <div className="flex items-center gap-2">
+                            <h3 className="font-bold text-slate-800 text-sm">Lecteur Vidéo du Cours</h3>
+                            <span
+                              className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${
+                                isYouTubeId(driveContent.video_drive_id)
+                                  ? 'bg-rose-100 text-rose-700'
+                                  : 'bg-sky-100 text-sky-700'
+                              }`}
+                            >
+                              {isYouTubeId(driveContent.video_drive_id) ? 'YouTube • Éco-Data' : 'Google Drive'}
+                            </span>
+                          </div>
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
@@ -3089,12 +3129,12 @@
                               <span>Plein écran</span>
                             </button>
                             <a
-                              href={`https://drive.google.com/file/d/${driveContent.video_drive_id}/view`}
+                              href={buildVideoExternalUrl(driveContent.video_drive_id)}
                               target="_blank"
                               rel="noreferrer"
                               className="px-2.5 py-1.5 rounded-xl bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-bold inline-flex items-center gap-1"
                             >
-                              <span>Drive</span>
+                              <span>{isYouTubeId(driveContent.video_drive_id) ? 'YouTube' : 'Drive'}</span>
                               <Icon name="ExternalLink" className="w-3.5 h-3.5" />
                             </a>
                           </div>
@@ -3102,15 +3142,46 @@
 
                         <div className="-mx-3 sm:mx-0">
                           <div className="relative w-full aspect-video sm:rounded-2xl overflow-hidden bg-slate-950 border-y sm:border border-slate-800 shadow-inner">
+                            {isVideoLoading && (
+                              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950 text-slate-300 z-10 pointer-events-none">
+                                <div className="w-8 h-8 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
+                                <span className="text-xs font-bold">Chargement de la vidéo...</span>
+                              </div>
+                            )}
                             <iframe
                               id="capsule-video-iframe"
                               loading="lazy"
                               title={capsule.title}
-                              src={`https://drive.google.com/file/d/${driveContent.video_drive_id}/preview`}
+                              src={buildVideoEmbedUrl(driveContent.video_drive_id)}
+                              onLoad={() => setIsVideoLoading(false)}
                               className="absolute inset-0 w-full h-full border-0"
-                              allow="autoplay; fullscreen; picture-in-picture"
+                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
                               allowFullScreen
                             />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 px-1 sm:px-0">
+                          <p className="text-[11px] text-slate-500">
+                            Astuce mobile : tourne ton téléphone en mode paysage pour voir les formules en grand.
+                          </p>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setResourceTab('pdf')}
+                              className="px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-extrabold inline-flex items-center gap-1.5"
+                            >
+                              <Icon name="FileText" className="w-3.5 h-3.5" />
+                              <span>Voir le Cours PDF</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setResourceTab('quiz')}
+                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm"
+                            >
+                              <span>Passer au Quiz 20/20</span>
+                              <Icon name="ChevronRight" className="w-3.5 h-3.5" />
+                            </button>
                           </div>
                         </div>
                       </>
@@ -4545,12 +4616,12 @@
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo Google Drive (Optionnel)</label>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Lien ou ID Vidéo (YouTube ou Google Drive — Optionnel)</label>
                     <input
                       type="text"
                       value={newCapVideoId}
                       onChange={(e) => setNewCapVideoId(e.target.value)}
-                      placeholder="https://drive.google.com/file/d/... ou ID"
+                      placeholder="Lien/ID YouTube (11 car.) ou Google Drive"
                       className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs font-mono"
                     />
                   </div>
