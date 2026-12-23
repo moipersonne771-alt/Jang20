@@ -267,7 +267,7 @@
       if (!videoId) return '';
       const clean = videoId.trim();
       if (isYouTubeId(clean)) {
-        return `https://www.youtube-nocookie.com/embed/${clean}?rel=0&modestbranding=1`;
+        return `https://www.youtube.com/embed/${clean}?rel=0&modestbranding=1&playsinline=1&enablejsapi=1&controls=0`;
       }
       return `https://drive.google.com/file/d/${clean}/preview`;
     };
@@ -1353,14 +1353,13 @@
 
       const [selectedPlanCode, setSelectedPlanCode] = useState('');
       const [lessonSearch, setLessonSearch] = useState('');
+      const [expandedModuleIds, setExpandedModuleIds] = useState({});
 
-      const openPremiumGate = (capsuleObj) => {
-        setGuestGateStep('ask');
-        setGuestCode('');
-        setGuestLoginError('');
-        setGuestRegError('');
-        setGuestLevelId(selectedLevelId || db.levels[0]?.id || '');
-        setPremiumModalCapsule(capsuleObj);
+      const toggleModuleAccordion = (modId) => {
+        setExpandedModuleIds((prev) => ({
+          ...prev,
+          [modId]: !prev[modId],
+        }));
       };
 
       const handleGuestQuickLogin = async (e) => {
@@ -2010,6 +2009,13 @@
 
                 if (lessonSearch.trim() && capsulesInMod.length === 0) return null;
 
+                const validatedInMod = currentUser
+                  ? allCapsInMod.filter((c) => isCapsuleValidatedInDb(currentUser.id, c.id)).length
+                  : 0;
+                const isExpanded = lessonSearch.trim()
+                  ? true
+                  : Boolean(expandedModuleIds[mod.id]);
+
                 return (
                   <div
                     key={mod.id}
@@ -2019,11 +2025,21 @@
                         : 'bg-slate-100/80 border-slate-200 opacity-85'
                     }`}
                   >
-                    <div className="p-5 sm:p-6 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleModuleAccordion(mod.id)}
+                      aria-expanded={isExpanded}
+                      className={`w-full text-left p-5 sm:p-6 flex items-center justify-between gap-4 hover:bg-slate-50/70 transition-colors cursor-pointer ${
+                        isExpanded ? 'border-b border-slate-100' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2.5 py-0.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold">
                             Module {mod.order_index}
+                          </span>
+                          <span className="px-2.5 py-0.5 rounded-lg bg-emerald-50 text-emerald-700 text-[11px] font-bold border border-emerald-200/60">
+                            {validatedInMod}/{allCapsInMod.length} leçon{allCapsInMod.length > 1 ? 's' : ''}
                           </span>
                           {!modUnlocked && (
                             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-amber-100 text-amber-800 text-[11px] font-bold">
@@ -2041,8 +2057,16 @@
                           </p>
                         )}
                       </div>
-                    </div>
+                      <div
+                        className={`w-9 h-9 rounded-full bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 transition-transform duration-200 ${
+                          isExpanded ? 'rotate-180 bg-emerald-100 text-emerald-700' : ''
+                        }`}
+                      >
+                        <Icon name="ChevronDown" className="w-5 h-5" />
+                      </div>
+                    </button>
 
+                    {isExpanded && (
                     <div className="divide-y divide-slate-100">
                       {capsulesInMod.map((cap) => {
                         const seqUnlocked = currentUser
@@ -2169,6 +2193,7 @@
                         );
                       })}
                     </div>
+                    )}
                   </div>
                 );
               })}
@@ -2741,148 +2766,33 @@
       const [isLoadingCapsule, setIsLoadingCapsule] = useState(true);
       const [isSubmittingQuiz, setIsSubmittingQuiz] = useState(false);
       const [isVideoLoading, setIsVideoLoading] = useState(true);
-      // États dédiés au Mode Révision / Entraînement libre (après validation 20/20)
-      const [isRevisionMode, setIsRevisionMode] = useState(startInRevision);
-      const [revisionQuestions, setRevisionQuestions] = useState([]);
-      const [isLoadingRevision, setIsLoadingRevision] = useState(false);
-      const [revisionAnswers, setRevisionAnswers] = useState({});
-      const [revisionResult, setRevisionResult] = useState(null);
+      const [isCinemaMode, setIsCinemaMode] = useState(false);
+      const [isPlaying, setIsPlaying] = useState(false);
 
-      const capsule = db.capsules.find((c) => c.id === capsuleId);
-      const moduleObj = db.modules.find((m) => m.id === capsule?.module_id);
-
-      const nextCapsule = useMemo(() => {
-        if (!capsule) return null;
-        return (
-          db.capsules
-            .filter((c) => c.module_id === capsule.module_id && c.order_index > capsule.order_index)
-            .sort((a, b) => a.order_index - b.order_index)[0] || null
+      const sendYouTubeCommand = (func, args = []) => {
+        const iframe = document.getElementById('capsule-video-iframe');
+        if (!iframe || !iframe.contentWindow) return;
+        iframe.contentWindow.postMessage(
+          JSON.stringify({ event: 'command', func, args }),
+          '*'
         );
-      }, [db.capsules, capsule]);
+      };
 
-      const currentProgress = useMemo(() => {
-        if (!currentUser) return null;
-        return db.student_capsule_progress.find(
-          (p) => p.user_id === currentUser.id && p.capsule_id === capsuleId
-        );
-      }, [db.student_capsule_progress, currentUser, capsuleId]);
-
-      const isAlreadyValidated = useMemo(() => {
-        return Boolean(
-          currentProgress &&
-            (Boolean(currentProgress.is_completed) || Number(currentProgress.score_out_of_20) >= 20)
-        );
-      }, [currentProgress]);
-
-      // Charger toutes les questions d'une capsule pour le mode révision (RPC sécurisée + REST + Cache local)
-      const startRevisionQuiz = useCallback(async () => {
-        if (!capsuleId) return;
-        setIsRevisionMode(true);
-        setRevisionAnswers({});
-        setRevisionResult(null);
-        setIsLoadingRevision(true);
-        try {
-          let loadedQuestions = [];
-
-          // 1. Appel en priorité à la fonction RPC SECURITY DEFINER get_capsule_revision_quiz
-          if (currentUser && callSupabaseRpc) {
-            try {
-              const rpcRes = await callSupabaseRpc('get_capsule_revision_quiz', {
-                p_user_id: currentUser.id,
-                p_capsule_id: capsuleId,
-              });
-              if (rpcRes && rpcRes.success && Array.isArray(rpcRes.questions)) {
-                loadedQuestions = rpcRes.questions;
-              }
-            } catch {}
-          }
-
-          // 2. Repli sur l'API REST si la RPC n'est pas encore créée
-          if (loadedQuestions.length === 0) {
-            const res = await fetch(
-              `${SUPABASE_URL}/rest/v1/quiz_questions?select=id,question_text,options,correct_option_index,explanation,order_index&capsule_id=eq.${capsuleId}&order=order_index.asc`,
-              {
-                headers: {
-                  apikey: SUPABASE_ANON_KEY,
-                  Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-                },
-              }
-            );
-            const restRows = res.ok ? await res.json() : [];
-            if (Array.isArray(restRows) && restRows.length > 0) {
-              loadedQuestions = restRows;
-            }
-          }
-
-          // 3. Repli sur le cache local
-          if (loadedQuestions.length === 0) {
-            const localBank = readLocalQuestionBank();
-            if (Array.isArray(localBank[capsuleId]) && localBank[capsuleId].length > 0) {
-              loadedQuestions = localBank[capsuleId];
-            }
-          }
-
-          if (loadedQuestions.length > 0) {
-            mergeQuestionsIntoLocalBank(capsuleId, loadedQuestions);
-            setRevisionQuestions(loadedQuestions);
+      const handleTogglePlayPause = () => {
+        if (isYouTubeId(driveContent?.video_drive_id)) {
+          if (isPlaying) {
+            sendYouTubeCommand('pauseVideo');
+            setIsPlaying(false);
           } else {
-            setRevisionQuestions([]);
+            sendYouTubeCommand('playVideo');
+            setIsPlaying(true);
           }
-        } catch {
-          const localBank = readLocalQuestionBank();
-          setRevisionQuestions(Array.isArray(localBank[capsuleId]) ? localBank[capsuleId] : []);
-        } finally {
-          setIsLoadingRevision(false);
         }
-      }, [capsuleId, currentUser, callSupabaseRpc]);
+      };
 
-      const loadCapsuleData = async () => {
-        if (!capsuleId) return;
-        setIsLoadingCapsule(true);
-        try {
-          if (currentUser) {
-            const [contentRes, quizRes] = await Promise.all([
-              callSupabaseRpc('get_capsule_content_for_student', {
-                p_user_id: currentUser.id,
-                p_capsule_id: capsuleId,
-              }),
-              callSupabaseRpc('get_capsule_quiz_for_student', {
-                p_user_id: currentUser.id,
-                p_capsule_id: capsuleId,
-              }),
-            ]);
-
-            if (contentRes && contentRes.locked) {
-              onSubscriptionExpired?.();
-              return;
-            }
-
-            if (contentRes && contentRes.success && !contentRes.locked) {
-              setDriveContent(contentRes);
-            }
-            if (quizRes && quizRes.success && Array.isArray(quizRes.questions)) {
-              setQuizQuestions(quizRes.questions);
-              mergeQuestionsIntoLocalBank(capsuleId, quizRes.questions);
-            }
-          } else {
-            const res = await fetch(
-              `${SUPABASE_URL}/rest/v1/capsules?select=id,title,video_drive_id,pdf_drive_id,exercises_drive_id&id=eq.${capsuleId}&is_free_preview=eq.true`,
-              {
-                headers: {
-                  apikey: SUPABASE_ANON_KEY,
-                  Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-                },
-              }
-            );
-            const rows = await res.json();
-            if (Array.isArray(rows) && rows[0]) {
-              setDriveContent(rows[0]);
-            }
-          }
-        } catch (err) {
-          notify('Erreur lors du chargement de la capsule : ' + err.message, 'error');
-        } finally {
-          setIsLoadingCapsule(false);
+      const handleSeekRelative = (seconds) => {
+        if (isYouTubeId(driveContent?.video_drive_id)) {
+          sendYouTubeCommand('seekBy', [seconds, true]);
         }
       };
 
@@ -2893,6 +2803,7 @@
         setRevisionResult(null);
         setRevisionAnswers({});
         setIsVideoLoading(true);
+        setIsCinemaMode(false);
         loadCapsuleData();
         if (startInRevision) {
           startRevisionQuiz();
@@ -3114,13 +3025,22 @@
                             <button
                               type="button"
                               onClick={() => {
+                                const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+                                if (isIOS) {
+                                  setIsCinemaMode(true);
+                                  return;
+                                }
                                 const iframeEl = document.getElementById('capsule-video-iframe');
-                                if (iframeEl) {
-                                  if (iframeEl.requestFullscreen) {
-                                    iframeEl.requestFullscreen().catch(() => {});
-                                  } else if (iframeEl.webkitRequestFullscreen) {
+                                if (iframeEl && iframeEl.requestFullscreen) {
+                                  iframeEl.requestFullscreen().catch(() => setIsCinemaMode(true));
+                                } else if (iframeEl && iframeEl.webkitRequestFullscreen) {
+                                  try {
                                     iframeEl.webkitRequestFullscreen();
+                                  } catch {
+                                    setIsCinemaMode(true);
                                   }
+                                } else {
+                                  setIsCinemaMode(true);
                                 }
                               }}
                               className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm transition-colors"
@@ -3140,13 +3060,47 @@
                           </div>
                         </div>
 
-                        <div className="-mx-3 sm:mx-0">
-                          <div className="relative w-full aspect-video sm:rounded-2xl overflow-hidden bg-slate-950 border-y sm:border border-slate-800 shadow-inner">
+                        <div
+                          className={
+                            isCinemaMode
+                              ? 'fixed inset-0 z-50 bg-slate-950 flex flex-col items-center justify-center p-2 sm:p-4'
+                              : '-mx-3 sm:mx-0'
+                          }
+                        >
+                          {isCinemaMode && (
+                            <div className="w-full max-w-6xl flex items-center justify-between mb-3 px-2">
+                              <span className="text-xs font-bold text-slate-300 truncate pr-3">
+                                <MathText text={capsule.title} />
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setIsCinemaMode(false)}
+                                className="px-3.5 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-extrabold shrink-0"
+                              >
+                                ✕ Fermer
+                              </button>
+                            </div>
+                          )}
+                          <div
+                            className={`relative w-full overflow-hidden bg-slate-950 shadow-inner ${
+                              isCinemaMode
+                                ? 'max-w-6xl aspect-video rounded-xl border border-slate-800'
+                                : 'aspect-video min-h-[240px] sm:min-h-[420px] rounded-xl border border-slate-800'
+                            }`}
+                          >
                             {isVideoLoading && (
                               <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950 text-slate-300 z-10 pointer-events-none">
                                 <div className="w-8 h-8 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin"></div>
                                 <span className="text-xs font-bold">Chargement de la vidéo...</span>
                               </div>
+                            )}
+                            {/* Couche de protection qui empêche les clics parasites sur le cadre pour YouTube */}
+                            {isYouTubeId(driveContent.video_drive_id) && (
+                              <div
+                                onClick={handleTogglePlayPause}
+                                className="absolute inset-0 z-10 cursor-pointer"
+                                title={isPlaying ? 'Mettre en pause' : 'Lire la vidéo'}
+                              />
                             )}
                             <iframe
                               id="capsule-video-iframe"
@@ -3154,40 +3108,51 @@
                               title={capsule.title}
                               src={buildVideoEmbedUrl(driveContent.video_drive_id)}
                               onLoad={() => setIsVideoLoading(false)}
-                              className="absolute inset-0 w-full h-full border-0"
-                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                              className={`absolute inset-0 w-full h-full border-0 ${
+                                isYouTubeId(driveContent.video_drive_id) ? 'pointer-events-none' : ''
+                              }`}
+                              referrerPolicy="strict-origin-when-cross-origin"
+                              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
                               allowFullScreen
                             />
                           </div>
-                        </div>
 
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1 px-1 sm:px-0">
-                          <p className="text-[11px] text-slate-500">
-                            Astuce mobile : tourne ton téléphone en mode paysage pour voir les formules en grand.
-                          </p>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setResourceTab('pdf')}
-                              className="px-3.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 text-xs font-extrabold inline-flex items-center gap-1.5"
-                            >
-                              <Icon name="FileText" className="w-3.5 h-3.5" />
-                              <span>Voir le Cours PDF</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setResourceTab('quiz')}
-                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-sm"
-                            >
-                              <span>Passer au Quiz 20/20</span>
-                              <Icon name="ChevronRight" className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                          {/* Barre de contrôle personnalisée sous la vidéo */}
+                          {isYouTubeId(driveContent.video_drive_id) ? (
+                            <div className="mt-2.5 px-3 py-2.5 rounded-2xl bg-slate-900 text-white flex items-center justify-center gap-3 sm:gap-5 shadow-md">
+                              <button
+                                type="button"
+                                onClick={() => handleSeekRelative(-10)}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold inline-flex items-center gap-1 transition-colors"
+                              >
+                                <span>-10s</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleTogglePlayPause}
+                                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-extrabold inline-flex items-center gap-1.5 shadow-sm transition-colors"
+                              >
+                                <Icon name={isPlaying ? 'Pause' : 'Play'} className="w-4 h-4" />
+                                <span>{isPlaying ? 'Pause' : 'Lecture'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSeekRelative(10)}
+                                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-bold inline-flex items-center gap-1 transition-colors"
+                              >
+                                <span>+10s</span>
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="mt-2 px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-medium text-center">
+                              Pour masquer totalement les boutons d'origine et activer nos boutons <strong>Lecture / Pause / -10s / +10s</strong>, utilisez un lien <strong>YouTube (Non répertorié)</strong> à la place de Google Drive.
+                            </div>
+                          )}
                         </div>
                       </>
                     ) : (
-                      <div className="p-12 text-center text-slate-500 text-sm">
-                        Vidéo non disponible pour cette capsule.
+                      <div className="p-12 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-300 text-slate-500 text-sm">
+                        Aucune vidéo n'est encore associée à cette capsule.
                       </div>
                     )}
                   </div>
@@ -3197,30 +3162,30 @@
                   <div className="p-4 sm:p-6 space-y-4">
                     {driveContent?.pdf_drive_id ? (
                       <>
-                        <div className="flex items-center justify-between">
-                          <h3 className="font-bold text-slate-800 text-sm">Support de Cours PDF</h3>
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-bold text-slate-800 text-sm">Fiche de Cours PDF</h3>
                           <a
                             href={`https://drive.google.com/file/d/${driveContent.pdf_drive_id}/view`}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-xs font-bold text-sky-600 hover:underline inline-flex items-center gap-1"
+                            className="px-3 py-1.5 rounded-xl bg-sky-50 text-sky-700 hover:bg-sky-100 text-xs font-bold inline-flex items-center gap-1"
                           >
-                            <span>Télécharger / Agrandir</span>
+                            <span>Ouvrir le PDF</span>
                             <Icon name="ExternalLink" className="w-3.5 h-3.5" />
                           </a>
                         </div>
-                        <div className="h-[520px] w-full rounded-2xl overflow-hidden bg-slate-100 border border-slate-200">
+                        <div className="relative w-full h-[500px] sm:h-[650px] rounded-2xl overflow-hidden border border-slate-200 bg-slate-50">
                           <iframe
-                            loading="lazy"
-                            title="PDF Cours"
+                            title="Fiche PDF"
                             src={`https://drive.google.com/file/d/${driveContent.pdf_drive_id}/preview`}
-                            className="w-full h-full"
+                            className="w-full h-full border-0"
+                            allow="autoplay"
                           />
                         </div>
                       </>
                     ) : (
-                      <div className="p-12 text-center text-slate-500 text-sm">
-                        Fiche PDF non disponible pour cette capsule.
+                      <div className="p-12 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-300 text-slate-500 text-sm">
+                        Aucune fiche PDF n'est encore associée à cette capsule.
                       </div>
                     )}
                   </div>
@@ -3230,51 +3195,42 @@
                   <div className="p-4 sm:p-6 space-y-4">
                     {driveContent?.exercises_drive_id ? (
                       <>
-                        <div className="flex items-center justify-between">
-                          <h3 className="font-bold text-slate-800 text-sm">Fiche d'Exercices Corrigés</h3>
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="font-bold text-slate-800 text-sm">Série d'Exercices</h3>
                           <a
                             href={`https://drive.google.com/file/d/${driveContent.exercises_drive_id}/view`}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-xs font-bold text-sky-600 hover:underline inline-flex items-center gap-1"
+                            className="px-3 py-1.5 rounded-xl bg-amber-50 text-amber-800 hover:bg-amber-100 text-xs font-bold inline-flex items-center gap-1"
                           >
-                            <span>Ouvrir dans Drive</span>
+                            <span>Ouvrir les exercices</span>
                             <Icon name="ExternalLink" className="w-3.5 h-3.5" />
                           </a>
                         </div>
-                        <div className="h-[520px] w-full rounded-2xl overflow-hidden bg-slate-100 border border-slate-200">
+                        <div className="relative w-full h-[500px] sm:h-[650px] rounded-2xl overflow-hidden border border-slate-200 bg-slate-50">
                           <iframe
-                            loading="lazy"
-                            title="PDF Exercices"
+                            title="Série d'Exercices"
                             src={`https://drive.google.com/file/d/${driveContent.exercises_drive_id}/preview`}
-                            className="w-full h-full"
+                            className="w-full h-full border-0"
+                            allow="autoplay"
                           />
                         </div>
                       </>
                     ) : (
-                      <div className="p-12 text-center text-slate-500 text-sm">
-                        Aucune fiche d'exercices séparée pour cette capsule. Passe directement au Quiz 20/20 !
+                      <div className="p-12 text-center bg-slate-50 rounded-2xl border border-dashed border-slate-300 text-slate-500 text-sm">
+                        Aucune série d'exercices n'est encore associée à cette capsule.
                       </div>
                     )}
                   </div>
                 )}
 
                 {resourceTab === 'quiz' && (
-                  <div className="p-5 sm:p-8 space-y-6">
+                  <div className="p-4 sm:p-6 space-y-6">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
                       <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-lg font-black text-slate-900">
-                            {isRevisionMode
-                              ? 'Mode Révision & Entraînement Libre'
-                              : 'Évaluation de maîtrise (Exigence 20/20)'}
-                          </h3>
-                          {isRevisionMode && (
-                            <span className="px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-extrabold">
-                              Validation 20/20 conservée
-                            </span>
-                          )}
-                        </div>
+                        <h3 className="text-lg font-black text-slate-900">
+                          {isRevisionMode ? 'Mode Révision Libre (Entraînement)' : 'Quiz de Validation 20/20'}
+                        </h3>
                         <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
                           {isRevisionMode
                             ? 'Entraîne-toi librement sur toutes les questions du chapitre sans risque de perdre ta validation.'
